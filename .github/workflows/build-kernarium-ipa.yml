@@ -33,6 +33,8 @@ jobs:
           command -v aclocal || brew install automake
           command -v libtoolize || brew install libtool
           command -v gmake || brew install make
+          command -v ld.lld || brew install llvm
+          echo "$(brew --prefix)/opt/llvm/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           meson --version; gmake --version | head -1
@@ -65,13 +67,13 @@ jobs:
         run: |
           SRC=$(kernel/mainline-6.18/scripts/source-location.sh --require-source)
           kernel/mainline-6.18/build/build-kernel.sh --build .build/kernel/build-linux --slice arm64 --product linux --jobs $JOBS
-          OBJCOPY=$(xcrun --sdk macosx --find llvm-objcopy)
+          OBJCOPY="$(command -v llvm-objcopy || xcrun --sdk macosx --find llvm-objcopy)"
           python3 kernel/mainline-6.18/build/publish-artifact.py --source "$SRC" --build .build/kernel/build-linux --slice arm64 --product linux --output-root "$PWD/.build/kernel/artifacts" --release-id order3-fix-a1 --objcopy "$OBJCOPY"
       - name: Build Android kernel artifact
         run: |
           SRC=$(kernel/mainline-6.18/scripts/source-location.sh --require-source)
           kernel/mainline-6.18/build/build-kernel.sh --build .build/kernel/build-android --slice arm64 --product android --jobs $JOBS
-          OBJCOPY=$(xcrun --sdk macosx --find llvm-objcopy)
+          OBJCOPY="$(command -v llvm-objcopy || xcrun --sdk macosx --find llvm-objcopy)"
           python3 kernel/mainline-6.18/build/publish-artifact.py --source "$SRC" --build .build/kernel/build-android --slice arm64 --product android --output-root "$PWD/.build/kernel/artifacts" --release-id order3-fix-d1 --objcopy "$OBJCOPY"
       - name: iOS network prefix
         run: dependencies/build-ios-network.sh --platform ios --prefix .build/dependencies/ios-device-arm64/network --jobs $JOBS
