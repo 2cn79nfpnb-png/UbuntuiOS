@@ -2,22 +2,48 @@ name: build-kernarium-ipa
 on:
   workflow_dispatch:
   push:
+env:
+  JOBS: 4
 jobs:
   ipa:
     runs-on: macos-26
-    timeout-minutes: 240
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            external/sources
+            .build/dependency-cache
+          key: deps-sources-${{ github.sha }}
       - name: Toolchain
         run: |
           xcodebuild -version
           sw_vers
-          (command -v cmake && cmake --version | head -1) || brew install cmake
-          (command -v ninja && ninja --version) || brew install ninja
-      - name: Configure runtime
+          command -v cmake && cmake --version | head -1 || brew install cmake
+          command -v ninja && ninja --version || brew install ninja
+          command -v meson && meson --version || brew install meson
+      - name: Prepare sources
+        run: |
+          dependencies/prepare.sh --product macos
+          dependencies/prepare.sh --product apple-gpu-vulkan-experiment
+          dependencies/prepare.sh --product ios-network
+          dependencies/prepare.sh --product kernel-host-tools
+          dependencies/prepare.sh --archive-manifest dependencies/kernel-host-tools/archives.tsv
+      - name: Kernel host tools
+        run: dependencies/build-kernel-host-tools.sh --jobs $JOBS
+      - name: iOS network prefix
+        run: dependencies/build-ios-network.sh --platform ios --prefix .build/dependencies/ios-device-arm64/network --jobs $JOBS
+      - name: Apple GPU prefix (device)
+        run: dependencies/build-apple-gpu.sh --platform ios --prefix .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 --jobs $JOBS
+      - name: Configure Linux runtime
         run: cmake --preset kernarium-ios-device
-      - name: Build runtime
-        run: cmake --build --preset kernarium-ios-device
+      - name: Build Linux runtime
+        run: cmake --build --preset kernarium-ios-device -j $JOBS
+      - name: Configure Android runtime
+        run: cmake --preset kernarium-ios-device-android
+      - name: Build Android runtime
+        run: cmake --build --preset kernarium-ios-device-android -j $JOBS
       - name: Package frameworks
         run: sh Kernarium/scripts/package-ios-frameworks.sh --sdk device
       - name: Build app
@@ -36,6 +62,7 @@ jobs:
           shasum -a 256 dist/Kernarium-unsigned.ipa | tee dist/sha256.txt
           ls -lh dist
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: Kernarium-unsigned-ipa
           path: |
