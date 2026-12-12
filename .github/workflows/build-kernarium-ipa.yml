@@ -17,8 +17,8 @@ jobs:
           path: |
             external/sources
             .build/dependency-cache
-          .build/kernel-cache
-          key: deps-sources-${{ github.sha }}
+            .build/kernel-cache
+        key: deps-sources-${{ github.sha }}
       - name: Toolchain
         run: |
           xcodebuild -version
