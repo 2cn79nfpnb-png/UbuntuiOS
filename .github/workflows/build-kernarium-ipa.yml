@@ -56,8 +56,8 @@ jobs:
       - name: Prepare kernel source
         run: |
           mkdir -p .build/kernel-vol
-          hdiutil create -size 4g -fs 'Case-sensitive APFS' -volname kern-src \
-            .build/kernel-src.dmg -attach -mountpoint "$PWD/.build/kernel-vol"
+          hdiutil create -size 4g -fs 'Case-sensitive APFS' -volname kern-src .build/kernel-src.dmg
+          hdiutil attach .build/kernel-src.dmg -mountpoint "$PWD/.build/kernel-vol"
           printf 'UML_KERNEL_SOURCE_DIR=%s/.build/kernel-vol/linux\n' "$PWD" > kernel/mainline-6.18/source-location.conf
           kernel/mainline-6.18/scripts/prepare-source.sh --slice arm64 \
             --cache "$PWD/.build/kernel-vol/cache" 
