@@ -17,6 +17,7 @@ jobs:
           path: |
             external/sources
             .build/dependency-cache
+          .build/kernel-cache
           key: deps-sources-${{ github.sha }}
       - name: Toolchain
         run: |
@@ -44,6 +45,20 @@ jobs:
           dependencies/prepare.sh --archive-manifest dependencies/kernel-host-tools/archives.tsv
       - name: Kernel host tools
         run: dependencies/build-kernel-host-tools.sh --jobs $JOBS
+      - name: Prepare kernel source
+        run: kernel/mainline-6.18/scripts/prepare-source.sh --slice arm64
+      - name: Build Linux kernel artifact
+        run: |
+          SRC=$(kernel/mainline-6.18/scripts/source-location.sh --require-source)
+          kernel/mainline-6.18/build/build-kernel.sh --build .build/kernel/build-linux --slice arm64 --product linux --jobs $JOBS
+          OBJCOPY=$(xcrun --sdk macosx --find llvm-objcopy)
+          python3 kernel/mainline-6.18/build/publish-artifact.py --source "$SRC" --build .build/kernel/build-linux --slice arm64 --product linux --output-root "$PWD/.build/kernel/artifacts" --release-id order3-fix-a1 --objcopy "$OBJCOPY"
+      - name: Build Android kernel artifact
+        run: |
+          SRC=$(kernel/mainline-6.18/scripts/source-location.sh --require-source)
+          kernel/mainline-6.18/build/build-kernel.sh --build .build/kernel/build-android --slice arm64 --product android --jobs $JOBS
+          OBJCOPY=$(xcrun --sdk macosx --find llvm-objcopy)
+          python3 kernel/mainline-6.18/build/publish-artifact.py --source "$SRC" --build .build/kernel/build-android --slice arm64 --product android --output-root "$PWD/.build/kernel/artifacts" --release-id order3-fix-d1 --objcopy "$OBJCOPY"
       - name: iOS network prefix
         run: dependencies/build-ios-network.sh --platform ios --prefix .build/dependencies/ios-device-arm64/network --jobs $JOBS
       - name: Apple GPU prefix (device)
