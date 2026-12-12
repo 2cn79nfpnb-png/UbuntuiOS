@@ -20,7 +20,8 @@ jobs:
         run: |
           xcodebuild -version
           sw_vers
-          brew install cmake ninja meson make bison flex pkg-config || true
+          for t in cmake ninja meson; do command -v "$t" >/dev/null 2>&1 || brew install "$t"; done
+          command -v gmake >/dev/null 2>&1 || brew install make
           echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           cmake --version | head -1; ninja --version; meson --version; gmake --version | head -1
