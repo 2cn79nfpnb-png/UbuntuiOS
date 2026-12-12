@@ -1,0 +1,44 @@
+name: build-kernarium-ipa
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          sw_vers
+          (command -v cmake && cmake --version | head -1) || brew install cmake
+          (command -v ninja && ninja --version) || brew install ninja
+      - name: Configure runtime
+        run: cmake --preset kernarium-ios-device
+      - name: Build runtime
+        run: cmake --build --preset kernarium-ios-device
+      - name: Package frameworks
+        run: sh Kernarium/scripts/package-ios-frameworks.sh --sdk device
+      - name: Build app
+        run: |
+          xcodebuild -project Kernarium/Kernarium.xcodeproj -scheme Kernarium \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath .build/xcode \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Package IPA
+        run: |
+          APP=$(find .build/xcode/Build/Products -maxdepth 2 -name Kernarium.app | head -1)
+          echo "APP=$APP"
+          mkdir -p dist/Payload && cp -R "$APP" dist/Payload/
+          ( cd dist && zip -qry Kernarium-unsigned.ipa Payload )
+          shasum -a 256 dist/Kernarium-unsigned.ipa | tee dist/sha256.txt
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kernarium-unsigned-ipa
+          path: |
+            dist/Kernarium-unsigned.ipa
+            dist/sha256.txt
+          retention-days: 7
