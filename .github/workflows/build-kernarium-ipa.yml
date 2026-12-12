@@ -24,7 +24,8 @@ jobs:
           sw_vers
           command -v cmake && cmake --version | head -1
           command -v ninja && ninja --version
-          command -v meson || { python3 -m venv "$HOME/.venv" && "$HOME/.venv/bin/python" -m pip install meson && echo "$HOME/.venv/bin" >> "$GITHUB_PATH"; }
+          [ -x "$HOME/.venv/bin/meson" ] || { python3 -m venv "$HOME/.venv" && "$HOME/.venv/bin/python" -m pip install meson mako packaging pyyaml; }
+          echo "$HOME/.venv/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.venv/bin:$PATH"
           command -v aclocal || brew install automake
           command -v libtoolize || brew install libtool
