@@ -73,6 +73,7 @@ jobs:
           kernel/mainline-6.18/build/build-kernel.sh --build "$PWD/.build/kernel/build-linux" --slice arm64 --product linux --jobs $JOBS
           OBJCOPY=/opt/homebrew/opt/llvm/bin/llvm-objcopy
           python3 kernel/mainline-6.18/build/publish-artifact.py --source "$SRC" --build "$PWD/.build/kernel/build-linux" --slice arm64 --product linux --output-root "$PWD/.build/kernel/artifacts" --release-id order3-fix-a1 --objcopy "$OBJCOPY"
+          python3 kernel/mainline-6.18/build/sync-accepted-descriptor.py --bundle-dir "$PWD/.build/kernel/artifacts/mainline-6.18-arm64-4k-order3-fix-a1" --descriptor kernel/mainline-6.18/artifacts/accepted-4k.env
       - name: Build Android kernel artifact
         env:
           UML_KERNEL_CC: clang
@@ -83,6 +84,7 @@ jobs:
           kernel/mainline-6.18/build/build-kernel.sh --build "$PWD/.build/kernel/build-android" --slice arm64 --product android --jobs $JOBS
           OBJCOPY=/opt/homebrew/opt/llvm/bin/llvm-objcopy
           python3 kernel/mainline-6.18/build/publish-artifact.py --source "$SRC" --build "$PWD/.build/kernel/build-android" --slice arm64 --product android --output-root "$PWD/.build/kernel/artifacts" --release-id order3-fix-d1 --objcopy "$OBJCOPY"
+          python3 kernel/mainline-6.18/build/sync-accepted-descriptor.py --bundle-dir "$PWD/.build/kernel/artifacts/android-6.18-arm64-4k-order3-fix-d1" --descriptor kernel/mainline-6.18/artifacts/accepted-android-4k.env
       - name: iOS network prefix
         run: dependencies/build-ios-network.sh --platform ios --prefix .build/dependencies/ios-device-arm64/network --jobs $JOBS
       - name: Apple GPU prefix (device)
