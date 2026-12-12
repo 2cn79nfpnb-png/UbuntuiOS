@@ -38,10 +38,18 @@ jobs:
           meson --version; gmake --version | head -1
       - name: Prepare sources
         run: |
-          dependencies/prepare.sh --product macos
-          dependencies/prepare.sh --product apple-gpu-vulkan-experiment
-          dependencies/prepare.sh --product ios-network
-          dependencies/prepare.sh --product kernel-host-tools
+          prepare() {
+            local product="$1"
+            for attempt in 1 2 3 4 5; do
+              if dependencies/prepare.sh --product "$product"; then return 0; fi
+              echo "retry $product attempt $attempt"; sleep 10
+            done
+            return 1
+          }
+          prepare macos
+          prepare apple-gpu-vulkan-experiment
+          prepare ios-network
+          prepare kernel-host-tools
           dependencies/prepare.sh --archive-manifest dependencies/kernel-host-tools/archives.tsv
       - name: Kernel host tools
         run: dependencies/build-kernel-host-tools.sh --jobs $JOBS
