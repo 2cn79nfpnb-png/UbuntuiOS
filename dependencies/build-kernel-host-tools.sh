@@ -93,8 +93,8 @@ esac
 [ "$JOBS" -gt 0 ] || fail "jobs must be a positive integer"
 [ "$(uname -s)" = Darwin ] || fail "the kernel host tools are built on macOS"
 case "$(uname -m)" in
-arm64|aarch64|x86_64|amd64) ;;
-*) fail "unsupported host arch: $(uname -m)" ;;
+arm64|aarch64) ;;
+*) fail "the kernel host tools require an arm64 host" ;;
 esac
 
 . "$ROOT_DIR/dependencies/build-common.sh"
