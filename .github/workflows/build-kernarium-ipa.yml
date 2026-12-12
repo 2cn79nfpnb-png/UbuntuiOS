@@ -24,7 +24,9 @@ jobs:
           sw_vers
           command -v cmake && cmake --version | head -1
           command -v ninja && ninja --version
-          [ -x "$HOME/.venv/bin/meson" ] || { python3 -m venv "$HOME/.venv" && "$HOME/.venv/bin/python" -m pip install meson mako packaging pyyaml; }
+          [ -x "$HOME/.venv/bin/meson" ] || python3 -m venv "$HOME/.venv"
+          "$HOME/.venv/bin/python" -m pip install --force-reinstall meson mako packaging pyyaml
+          python3 -m pip install --break-system-packages --user mako packaging pyyaml
           echo "$HOME/.venv/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.venv/bin:$PATH"
           command -v aclocal || brew install automake
