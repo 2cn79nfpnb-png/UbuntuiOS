@@ -33,7 +33,7 @@ jobs:
           command -v aclocal || brew install automake
           command -v libtoolize || brew install libtool
           command -v gmake || brew install make
-          command -v ld.lld || brew install llvm
+          command -v ld.lld || brew install llvm lld
           echo "$(brew --prefix)/opt/llvm/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
@@ -65,9 +65,9 @@ jobs:
             --cache "$PWD/.build/kernel-vol/cache" 
       - name: Build Linux kernel artifact
         env:
-          UML_KERNEL_CC: /opt/homebrew/opt/llvm/bin/clang
-          UML_KERNEL_HOST_CC: /opt/homebrew/opt/llvm/bin/clang
-          UML_KERNEL_LD: /opt/homebrew/opt/llvm/bin/ld.lld
+          UML_KERNEL_CC: clang
+          UML_KERNEL_HOST_CC: clang
+          UML_KERNEL_LD: ld.lld
         run: |
           SRC=$(kernel/mainline-6.18/scripts/source-location.sh --require-source)
           kernel/mainline-6.18/build/build-kernel.sh --build .build/kernel/build-linux --slice arm64 --product linux --jobs $JOBS
@@ -75,9 +75,9 @@ jobs:
           python3 kernel/mainline-6.18/build/publish-artifact.py --source "$SRC" --build .build/kernel/build-linux --slice arm64 --product linux --output-root "$PWD/.build/kernel/artifacts" --release-id order3-fix-a1 --objcopy "$OBJCOPY"
       - name: Build Android kernel artifact
         env:
-          UML_KERNEL_CC: /opt/homebrew/opt/llvm/bin/clang
-          UML_KERNEL_HOST_CC: /opt/homebrew/opt/llvm/bin/clang
-          UML_KERNEL_LD: /opt/homebrew/opt/llvm/bin/ld.lld
+          UML_KERNEL_CC: clang
+          UML_KERNEL_HOST_CC: clang
+          UML_KERNEL_LD: ld.lld
         run: |
           SRC=$(kernel/mainline-6.18/scripts/source-location.sh --require-source)
           kernel/mainline-6.18/build/build-kernel.sh --build .build/kernel/build-android --slice arm64 --product android --jobs $JOBS
