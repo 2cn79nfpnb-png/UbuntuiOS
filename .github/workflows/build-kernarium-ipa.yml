@@ -22,13 +22,15 @@ jobs:
         run: |
           xcodebuild -version
           sw_vers
-          MISSING=""
-          for t in cmake ninja meson; do command -v "$t" >/dev/null 2>&1 || MISSING="$MISSING $t"; done
-          command -v gmake >/dev/null 2>&1 || MISSING="$MISSING make"
-          [ -z "$MISSING" ] || brew install $MISSING
+          command -v cmake && cmake --version | head -1
+          command -v ninja && ninja --version
+          command -v meson || python3 -m pip install --user meson
+          mkdir -p "$HOME/Library/Python/3.15/bin"
+          echo "$HOME/Library/Python/3.15/bin" >> "$GITHUB_PATH"
+          command -v gmake || brew install make
           echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
-          cmake --version | head -1; ninja --version; meson --version; gmake --version | head -1
+          meson --version; gmake --version | head -1
       - name: Prepare sources
         run: |
           dependencies/prepare.sh --product macos
