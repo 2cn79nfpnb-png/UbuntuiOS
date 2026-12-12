@@ -20,9 +20,10 @@ jobs:
         run: |
           xcodebuild -version
           sw_vers
-          command -v cmake && cmake --version | head -1 || brew install cmake
-          command -v ninja && ninja --version || brew install ninja
-          command -v meson && meson --version || brew install meson
+          brew install cmake ninja meson make bison flex pkg-config || true
+          echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          cmake --version | head -1; ninja --version; meson --version; gmake --version | head -1
       - name: Prepare sources
         run: |
           dependencies/prepare.sh --product macos
