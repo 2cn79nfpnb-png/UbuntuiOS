@@ -43,7 +43,7 @@ jobs:
       - name: Build Ubuntu ext4 guest image
         run: |
           mkdir -p "$PWD/.build/ubuntu-rootfs"
-          tools/rootfs/ubuntu/build-ubuntu-img.sh \
+          sudo tools/rootfs/ubuntu/build-ubuntu-img.sh \
             --work "$PWD/.build/ubuntu-rootfs/work" \
             --output "$PWD/.build/ubuntu-rootfs"
       - uses: actions/upload-artifact@v4
