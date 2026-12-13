@@ -29,7 +29,8 @@ fi
 
 echo "== 解包 rootfs（跳过 dev 设备节点，容器无 CAP_MKNOD）"
 mkdir -p "$WORK/rootfs/dev"
-tar -xpf "$ROOTFS_TAR" -C "$WORK/rootfs" --exclude='./dev/*'
+tar -xpf "$ROOTFS_TAR" -C "$WORK/rootfs" \
+  --exclude='dev/*' --exclude='./dev/*'
 # 容器里无法还原设备节点；UML 首启由 devtmpfs 重建，保留空目录即可
 
 
