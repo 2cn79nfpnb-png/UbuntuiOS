@@ -27,8 +27,11 @@ if [ "${ROOTFS_TAR:-}" = "" ]; then
   curl -fL --retry 3 -o "$ROOTFS_TAR" "$URL"
 fi
 
-echo "== 解包 rootfs"
-tar -xpf "$ROOTFS_TAR" -C "$WORK/rootfs"
+echo "== 解包 rootfs（跳过 dev 设备节点，容器无 CAP_MKNOD）"
+mkdir -p "$WORK/rootfs/dev"
+tar -xpf "$ROOTFS_TAR" -C "$WORK/rootfs" --exclude='./dev/*'
+# 容器里无法还原设备节点；UML 首启由 devtmpfs 重建，保留空目录即可
+
 
 echo "== 应用 Kernarium 引导策略"
 bash "$(dirname "$0")/ubuntu-kernarium.sh" "$WORK/rootfs"
