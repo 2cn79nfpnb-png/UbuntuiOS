@@ -508,6 +508,8 @@ std::vector<Entry> discover()
         // Vision Pro: it is unavailable there and raises), the camera keeps the mounting its sensor states, as a Mac's own
         // do.
         AVCaptureDeviceRotationCoordinator* rotation = [[AVCaptureDeviceRotationCoordinator alloc] initWithDevice:device previewLayer:nil];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         if (const auto angles = apple::rotationAnglesOf(rotation, {AVCaptureVideoOrientationPortrait, AVCaptureVideoOrientationPortraitUpsideDown,
                                                                      AVCaptureVideoOrientationLandscapeRight, AVCaptureVideoOrientationLandscapeLeft})) {
             for (std::size_t index = 0; index < angles->size(); ++index) entry.discovered.coordinatorAngles[index] = angleNumber((*angles)[index]);
@@ -515,6 +517,7 @@ std::vector<Entry> discover()
             info.sensorOrientation = entry.mounting.stated;
             info.presentationTurn = entry.mounting.presentationTurn;
         }
+#pragma clang diagnostic pop
 #endif
         entry.discovered.stated = std::uint16_t(entry.mounting.stated);
         entry.discovered.turn = std::uint16_t(entry.mounting.connectionTurn);
