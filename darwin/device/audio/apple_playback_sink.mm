@@ -332,20 +332,12 @@ struct Output final {
 [[nodiscard]] bool connectPlayer(AVAudioEngine* engine,
     AVAudioPlayerNode* player, AVAudioFormat* format, NSError** error)
 {
-    if (@available(iOS 27.0, *)) {
-        return [engine connect:player
-                            to:engine.mainMixerNode
-                        format:format
-                         error:error];
-    }
     [engine connect:player to:engine.mainMixerNode format:format];
     return true;
 }
 
 [[nodiscard]] bool startPlayer(AVAudioPlayerNode* player, NSError** error)
 {
-    if (@available(iOS 27.0, *))
-        return [player playAndReturnError:error];
     // `play` reports nothing, and it returns with the player stopped when its
     // engine stopped between the engine's start and this call, as a change of
     // the format or the route does. What counts is that the player plays.
@@ -525,83 +517,32 @@ public:
                           return;
                       flags->signal(flags->configurationChanged);
                     }];
-        if (@available(iOS 27.0, *)) {
-            /* iOS 27 replaces the interruption notification with two: the
-             * session becoming inactive, which also reports the app's own
-             * deactivations, and the system's resumption recommendation. An
-             * interruption is a deactivation that carries an interruption
-             * context. Every recommendation ends the interruption; whether the
-             * sink takes the session back at once depends on its advice (see
-             * endInterruption). */
-            deactivationObserver_ = [[NSNotificationCenter defaultCenter]
-                addObserverForName:AVAudioSessionDidBecomeInactiveNotification
-                            object:[AVAudioSession sharedInstance]
-                             queue:nil
-                        usingBlock:^(NSNotification* notification) {
-                          const auto flags = weakNotifications.lock();
-                          if (!flags)
-                              return;
-                          const AVAudioSessionDeactivationContext* context =
-                              notification.userInfo[
-                                  AVAudioSessionDeactivationContextKey];
-                          if (context.interruptionContext != nil)
-                              flags->report({.began = true,
-                                  .number = session::interruptions()
-                                                .posted(client)});
-                          else if (context.source ==
-                                   AVAudioSessionDeactivationSourceSystem)
-                              flags->invalidateSession();
-                        }];
-            resumptionObserver_ = [[NSNotificationCenter defaultCenter]
-                addObserverForName:
-                    AVAudioSessionResumptionRecommendationNotification
-                            object:[AVAudioSession sharedInstance]
-                             queue:nil
-                        usingBlock:^(NSNotification* notification) {
-                          const auto flags = weakNotifications.lock();
-                          if (!flags)
-                              return;
-                          const AVAudioSessionResumptionContext* context =
-                              notification.userInfo[
-                                  AVAudioSessionResumptionContextKey];
-                          flags->report({.resumeRecommended =
-                                  context.recommendation ==
-                                  AVAudioSessionResumptionRecommendationShouldResume});
-                        }];
-        } else {
-            /* Before iOS 27 the system posts one notification, for an
-             * interruption's beginning and its end. The sink resumes on every
-             * end it reports, and takes the session back at once only on the
-             * system's advice, which the end's options carry. iOS 27
-             * deprecates the notification, which a system from iOS 27 on
-             * never reaches here. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            interruptionObserver_ = [[NSNotificationCenter defaultCenter]
-                addObserverForName:AVAudioSessionInterruptionNotification
-                            object:[AVAudioSession sharedInstance]
-                             queue:nil
-                        usingBlock:^(NSNotification* notification) {
-                          const auto flags = weakNotifications.lock();
-                          if (!flags)
-                              return;
-                          const NSNumber* type = notification.userInfo[
-                              AVAudioSessionInterruptionTypeKey];
-                          if (type.unsignedIntegerValue ==
-                              AVAudioSessionInterruptionTypeBegan) {
-                              flags->report({.began = true,
-                                  .number = session::interruptions()
-                                                .posted(client)});
-                              return;
-                          }
-                          const NSNumber* options = notification.userInfo[
-                              AVAudioSessionInterruptionOptionKey];
-                          flags->report({.resumeRecommended =
-                                  (options.unsignedIntegerValue &
-                                      AVAudioSessionInterruptionOptionShouldResume) != 0});
-                        }];
+        interruptionObserver_ = [[NSNotificationCenter defaultCenter]
+            addObserverForName:AVAudioSessionInterruptionNotification
+                        object:[AVAudioSession sharedInstance]
+                         queue:nil
+                    usingBlock:^(NSNotification* notification) {
+                      const auto flags = weakNotifications.lock();
+                      if (!flags)
+                          return;
+                      const NSNumber* type = notification.userInfo[
+                          AVAudioSessionInterruptionTypeKey];
+                      if (type.unsignedIntegerValue ==
+                          AVAudioSessionInterruptionTypeBegan) {
+                          flags->report({.began = true,
+                              .number = session::interruptions()
+                                            .posted(client)});
+                          return;
+                      }
+                      const NSNumber* options = notification.userInfo[
+                          AVAudioSessionInterruptionOptionKey];
+                      flags->report({.resumeRecommended =
+                              (options.unsignedIntegerValue &
+                                  AVAudioSessionInterruptionOptionShouldResume) != 0});
+                    }];
 #pragma clang diagnostic pop
-        }
 #endif
     }
 
