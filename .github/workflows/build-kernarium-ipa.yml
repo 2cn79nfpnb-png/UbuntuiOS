@@ -7,7 +7,31 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: "1"
   HOMEBREW_NO_ENV_HINTS: "1"
 jobs:
+  boot-base:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cpio gzip make e2fsprogs gdisk curl python3 tar sudo \
+            debootstrap ca-certificates
+      - name: Build aarch64 boot base
+        run: |
+          mkdir -p "$HOME/base-work" "$HOME/base-release"
+          tools/rootfs/starter/build-all.sh \
+            --work "$HOME/base-work" \
+            --output "$HOME/base-release/release" \
+            --product boot-base-aarch64 --jobs $JOBS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-base-aarch64
+          path: $HOME/base-release/release/uml-boot-base-aarch64.cpio.gz
+
   ipa:
+    needs: boot-base
     runs-on: macos-26
     timeout-minutes: 350
     steps:
@@ -19,6 +43,20 @@ jobs:
             .build/dependency-cache
             .build/kernel-cache
           key: deps-sources-${{ github.sha }}
+      - name: Download boot base
+        uses: actions/download-artifact@v4
+        with:
+          name: boot-base-aarch64
+          path: .build/rootfs/starter-20260928-boot-base-r1
+      - name: Sync boot base descriptor
+        run: |
+          ARCH=.build/rootfs/starter-20260928-boot-base-r1/uml-boot-base-aarch64.cpio.gz
+          python3 tools/rootfs/starter/sync-boot-base-descriptor.py \
+            --archive "$ARCH" \
+            --descriptor tools/rootfs/boot-ramdisk/accepted-aarch64.env
+          python3 tools/rootfs/boot-ramdisk/verify_base.py \
+            --descriptor tools/rootfs/boot-ramdisk/accepted-aarch64.env \
+            --archive "$ARCH"
       - name: Toolchain
         run: |
           xcodebuild -version
@@ -62,7 +100,7 @@ jobs:
           hdiutil attach .build/kernel-src.dmg -mountpoint "$PWD/.build/kernel-vol"
           printf 'UML_KERNEL_SOURCE_DIR=%s/.build/kernel-vol/linux\n' "$PWD" > kernel/mainline-6.18/source-location.conf
           kernel/mainline-6.18/scripts/prepare-source.sh --slice arm64 \
-            --cache "$PWD/.build/kernel-vol/cache" 
+            --cache "$PWD/.build/kernel-vol/cache"
       - name: Build Linux kernel artifact
         env:
           UML_KERNEL_CC: clang
