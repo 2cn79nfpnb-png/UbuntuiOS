@@ -30,8 +30,29 @@ jobs:
           name: boot-base-aarch64
           path: .build/base-release/release/uml-boot-base-aarch64.cpio.gz
 
+  ubuntu-rootfs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl tar xz-utils openssl e2fsprogs
+      - name: Build Ubuntu ext4 guest image
+        run: |
+          mkdir -p "$PWD/.build/ubuntu-rootfs"
+          tools/rootfs/ubuntu/build-ubuntu-img.sh \
+            --work "$PWD/.build/ubuntu-rootfs/work" \
+            --output "$PWD/.build/ubuntu-rootfs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-rootfs-img
+          path: .build/ubuntu-rootfs/*.img
+
   ipa:
-    needs: boot-base
+    needs: [boot-base, ubuntu-rootfs]
     runs-on: macos-26
     timeout-minutes: 350
     steps:
@@ -43,6 +64,11 @@ jobs:
             .build/dependency-cache
             .build/kernel-cache
           key: deps-sources-${{ github.sha }}
+      - name: Place bundled Ubuntu image into app resources
+        uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-rootfs-img
+          path: Kernarium/Kernarium
       - name: Download boot base
         uses: actions/download-artifact@v4
         with:

@@ -425,6 +425,25 @@ enum RootfsImage {
         )[0]
     }
 
+    /// On first launch, copies the Ubuntu image bundled in the app Resources
+    /// into Documents, where the runtime looks for the guest disk. A copy is
+    /// needed because the bundle is read-only and the guest disk must be
+    /// writable; an existing Documents image (a user import or prior state)
+    /// is never overwritten.
+    static func installBundledImageIfNeeded(
+        fileManager: FileManager = .default
+    ) {
+        let filename = defaultFilename
+        let target = documentsDirectory.appendingPathComponent(filename)
+        guard !fileManager.fileExists(atPath: target.path) else { return }
+        let stem = (filename as NSString).deletingPathExtension
+        let ext = (filename as NSString).pathExtension
+        guard let source = Bundle.main.url(forResource: stem, withExtension: ext) else {
+            return
+        }
+        try? fileManager.copyItem(at: source, to: target)
+    }
+
     /// The runtime names the image in a UBD kernel argument, which cannot
     /// carry kernel whitespace (including byte 0xa0, which the kernel's
     /// Latin-1 table counts), a double quote, a comma or a colon. Such a name

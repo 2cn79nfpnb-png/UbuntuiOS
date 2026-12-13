@@ -5,6 +5,9 @@ import SwiftUI
 @main
 struct KernariumApp: App {
     init() {
+        // Before any view: install the bundled Ubuntu guest disk into
+        // Documents on first launch, before the launcher looks for it.
+        RootfsImage.installBundledImageIfNeeded()
         // Before any view: the display and the terminal compile Metal
         // pipelines as they are created, and that reads the shader cache.
         MetalShaderCache.removeIfBloatedBeforeFirstUse()
