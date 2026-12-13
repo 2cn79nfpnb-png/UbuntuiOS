@@ -20,15 +20,15 @@ jobs:
             debootstrap ca-certificates
       - name: Build aarch64 boot base
         run: |
-          mkdir -p "$HOME/base-work" "$HOME/base-release"
+          mkdir -p "$PWD/.build/base-work" "$PWD/.build/base-release"
           tools/rootfs/starter/build-all.sh \
-            --work "$HOME/base-work" \
-            --output "$HOME/base-release/release" \
+            --work "$PWD/.build/base-work" \
+            --output "$PWD/.build/base-release/release" \
             --product boot-base-aarch64 --jobs $JOBS
       - uses: actions/upload-artifact@v4
         with:
           name: boot-base-aarch64
-          path: $HOME/base-release/release/uml-boot-base-aarch64.cpio.gz
+          path: .build/base-release/release/uml-boot-base-aarch64.cpio.gz
 
   ipa:
     needs: boot-base
