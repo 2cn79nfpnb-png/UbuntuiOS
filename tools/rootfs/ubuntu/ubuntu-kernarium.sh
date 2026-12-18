@@ -15,8 +15,8 @@ printf 'Asia/Shanghai\n' > "$ROOT/etc/timezone"
 ln -sf /usr/share/zoneinfo/Asia/Shanghai "$ROOT/etc/localtime"
 
 echo "== 账户"
-ROOT_PW=$(openssl passwd -6 'ubuntu')
-USER_PW=$(openssl passwd -6 'ubuntu')
+ROOT_PW=$(openssl passwd -6 '123456')
+USER_PW=$(openssl passwd -6 '123456')
 sed -i "s|^root:[^:]*:|root:${ROOT_PW}:|" "$ROOT/etc/shadow"
 # 云镜像的 ubuntu 用户由 cloud-init 在首启创建；这里关掉了 cloud-init，所以自己补上
 U=$(awk -F: '$3==1000{print $1}' "$ROOT/etc/passwd")
@@ -99,7 +99,7 @@ mkdir -p "$ROOT/var/lib/apt/lists/partial"
 
 cat > "$ROOT/etc/motd" <<'MOTD'
 Ubuntu 26.04.1 LTS (Resolute Raccoon) — arm64, on iOS via Kernarium
-用户: ubuntu (sudo) / 密码: ubuntu     root 密码: ubuntu
+用户: ubuntu (sudo) / 密码: 123456     root 密码: 123456
 MOTD
 chmod 644 "$ROOT/etc/motd"
 
