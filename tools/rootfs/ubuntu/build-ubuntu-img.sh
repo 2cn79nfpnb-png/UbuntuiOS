@@ -34,6 +34,39 @@ tar -xpf "$ROOTFS_TAR" -C "$WORK/rootfs" \
 # 容器里无法还原设备节点；UML 首启由 devtmpfs 重建，保留空目录即可
 
 
+echo "== 安装 guest 3D 驱动（Mesa virtio-gpu / virgl / Venus）"
+APT_OPTS=(
+  -o "Dir=$WORK/rootfs"
+  -o APT::Architecture=arm64
+  -o "APT::Architectures::=arm64"
+  -o Debug::NoLocking=1
+  -o Acquire::Retries=3
+)
+apt-get "${APT_OPTS[@]}" update
+apt-get "${APT_OPTS[@]}" -y --download-only --no-install-recommends install \
+  libgl1-mesa-dri mesa-vulkan-drivers libegl1 libgles2 libgl1 libgbm1 \
+  libvulkan1 mesa-utils vulkan-tools
+DEBS="$WORK/rootfs/var/cache/apt/archives"
+for deb in "$DEBS"/*.deb; do
+  case "$(basename "$deb")" in
+    mesa-vulkan-drivers_*)
+      # 只要 Venus (virtio) ICD；其余厂商 Vulkan 驱动约 150 MB，丢弃
+      dpkg-deb --fsys-tarfile "$deb" | tar -x -C "$WORK/rootfs" \
+        ./usr/lib/aarch64-linux-gnu/libvulkan_virtio.so \
+        ./usr/share/vulkan/icd.d/virtio_icd.json
+      ;;
+    mesa-utils_*)
+      # 只是文档包；glxinfo/eglinfo/es2_info/vkgears 在 mesa-utils-bin
+      ;;
+    *)
+      dpkg-deb -x "$deb" "$WORK/rootfs"
+      ;;
+  esac
+done
+rm -f "$DEBS"/*.deb
+echo "== 刷新 guest ld.so.cache"
+ldconfig -r "$WORK/rootfs" 2>/dev/null || true
+
 echo "== 应用 Kernarium 引导策略"
 bash "$(dirname "$0")/ubuntu-kernarium.sh" "$WORK/rootfs"
 

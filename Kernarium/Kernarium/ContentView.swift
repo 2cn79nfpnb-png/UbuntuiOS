@@ -8,6 +8,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var serialConsole = SerialConsoleController()
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var launcher = EmulatorLauncher.shared
     @ObservedObject private var backgroundSession = BackgroundSession.shared
     @ObservedObject private var spacePause = GuestSpacePause.shared
@@ -165,6 +166,14 @@ struct ContentView: View {
             settingsPresented = false
             framebufferKeyboardVisible = false
             serialConsole.resignFirstResponder()
+        }
+        .task {
+            JitAcceleration.shared.prepareIfAttached()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                JitAcceleration.shared.prepareIfAttached()
+            }
         }
         .onChange(of: launcher.phase) { _, phase in
             GuestPictureInPicture.shared.guestRunningChanged(phase == .running)
@@ -809,7 +818,8 @@ private func runGuest(
     guestMemoryMiB: UInt32,
     vCPUCount: UInt32,
     autoResizeGuest: Bool,
-    gpuBudget: GPUBudgetParameters
+    gpuBudget: GPUBudgetParameters,
+    useJIT: Bool
 ) -> Int32 {
     boot.withCPaths { paths in
         var request = kernarium_runtime_boot()
@@ -829,6 +839,9 @@ private func runGuest(
         request.android_data_disk_path = paths[2]
         request.android_release_path = paths[3]
         request.android_data_gib = boot.androidDataGiB
+        request.use_jit = useJIT
+            ? UInt32(KERNARIUM_RUNTIME_ENGINE_JIT)
+            : UInt32(KERNARIUM_RUNTIME_ENGINE_GADGETS)
         return withUnsafePointer(to: &request) { pointer in
             kernarium_runtime_loader_run(view, pointer)
         }
@@ -870,6 +883,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// (`MemoryRefusal`): nothing started, and a relaunch is what starts it.
     @Published private(set) var memoryRefusal: String?
     private var restartIndicator = GuestRestartIndicator()
+    /// Set while a start waits for the JIT's preparation, so layout asks do
+    /// not pile up.
+    private var waitingForJIT = false
+    private var pendingStart: (GuestMetalView, GuestDisplayGeometry)?
     /// The name the running guest's own settings are stored under.
     private(set) var runningGuestName: String?
     private(set) var runningGuestIsAndroid = false
@@ -926,7 +943,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         view: GuestMetalView,
         geometry: GuestDisplayGeometry
     ) {
-        guard phase == .idle else { return }
+        guard phase == .idle, !waitingForJIT else { return }
         guard let rootfsFilename = RootfsImage.selectedFilename(
             configuredFilename: configuration.rootfsFilename
         ) else {
@@ -973,6 +990,27 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         if startShortage != nil { startShortage = nil }
         runningGuestName = rootfsFilename
         runningGuestIsAndroid = selection.flavor == .android
+        let shape = JitAcceleration.Shape(
+            memoryMiB: configuration.guestMemoryMiB,
+            vCPUCount: configuration.vCPUCount
+        )
+        JitAcceleration.shared.prepareIfAttached(
+            flavor: selection.flavor.rawValue, shape: shape
+        )
+        if JitAcceleration.shared.isPreparing(for: shape) {
+            waitingForJIT = true
+            pendingStart = (view, geometry)
+            Task { @MainActor [weak self] in
+                await JitAcceleration.shared.waitForPreparation()
+                guard let self else { return }
+                self.waitingForJIT = false
+                guard let pending = self.pendingStart else { return }
+                self.pendingStart = nil
+                self.start(view: pending.0, geometry: pending.1)
+            }
+            return
+        }
+        let useJIT = JitAcceleration.shared.nextStartUsesJIT(for: shape)
         guard kernarium_runtime_loader_select(
             selection.flavor.rawValue
         ) == 0 else {
@@ -1052,7 +1090,8 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                     guestMemoryMiB: guestMemoryMiB,
                     vCPUCount: vCPUCount,
                     autoResizeGuest: autoResizeGuest,
-                    gpuBudget: gpuBudget
+                    gpuBudget: gpuBudget,
+                    useJIT: useJIT
                 )
             }
             Task { @MainActor in

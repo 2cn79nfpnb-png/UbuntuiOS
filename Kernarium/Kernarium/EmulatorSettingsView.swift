@@ -7,6 +7,7 @@ import UIKit
 struct EmulatorSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var microphone = MicrophoneSetting.shared
+    @ObservedObject private var jit = JitAcceleration.shared
 
     @State private var configuration: EmulatorConfiguration
     @State private var backgroundMode: BackgroundMode
@@ -134,6 +135,22 @@ struct EmulatorSettingsView: View {
                     .accessibilityIdentifier("overlaySizeStepper")
                 }
 
+                Section("Acceleration") {
+                    Text(jitStatusText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("jitStatusText")
+
+                    if jit.canOpenStikDebug,
+                        jit.state == .off || jit.state == .waitingForDebugger {
+                        Button("Turn on JIT with StikDebug") {
+                            jit.turnOnWithStikDebug()
+                        }
+                        .disabled(jit.state == .waitingForDebugger)
+                        .accessibilityIdentifier("turnOnJITButton")
+                    }
+                }
+
                 // Unlike the rest of the form this applies at once, whatever
                 // Save or Cancel does: turning it on is when iOS asks for
                 // access (see MicrophoneSetting).
@@ -228,6 +245,9 @@ struct EmulatorSettingsView: View {
                     Text("Changes take effect the next time the app launches.")
                 }
             }
+            .task {
+                jit.prepareIfAttached()
+            }
             .navigationTitle("Emulator settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -243,6 +263,29 @@ struct EmulatorSettingsView: View {
                     .accessibilityIdentifier("settingsSaveButton")
                 }
             }
+        }
+    }
+
+    private var jitStatusText: String {
+        switch jit.state {
+        case .off:
+            return "CPU JIT is off: the guest runs on the slower gadget " +
+                "engine. GPU 3D (OpenGL/GLES/Vulkan over Virtio-GPU + " +
+                "KosmicKrisp) is always on. Open UbuntuiOS from StikDebug " +
+                "or tap the button below to prepare the JIT."
+        case .preparing:
+            return "CPU JIT: preparing executable memory with the debugger…"
+        case .active:
+            return "CPU JIT is active: the next start runs on the JIT " +
+                "engine. GPU 3D is on."
+        case .needsReopen:
+            return "CPU JIT was prepared for another guest RAM / vCPU " +
+                "size. Reopen UbuntuiOS from StikDebug to prepare it again."
+        case .failed:
+            return "CPU JIT could not be prepared; this session runs on " +
+                "the gadget engine. GPU 3D is on."
+        case .waitingForDebugger:
+            return "Waiting for StikDebug to attach to UbuntuiOS…"
         }
     }
 

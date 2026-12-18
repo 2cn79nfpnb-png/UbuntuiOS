@@ -89,6 +89,39 @@ for s in unattended-upgrades.service apt-daily.service apt-daily-upgrade.service
   ln -sf /dev/null "$ROOT/etc/systemd/system/$s"
 done
 
+echo "== 启动加速：屏蔽云镜像里用不到的慢服务"
+for s in ModemManager.service open-vm-tools.service vgauth.service \
+  lxd-installer.socket ubuntu-advantage.service ua-reboot-cmds.service \
+  networkd-dispatcher.service chrony.service chronyd.service \
+  secureboot-db.service udisks2.service sysstat.service mdmonitor.service \
+  mdmonitor-oneshot.timer e2scrub_reap.service iscsi.service iscsid.socket \
+  dm-event.socket dm-event.service uuidd.socket apport.service \
+  apport-autoreport.path apport-forward.socket rsyslog.service \
+  dmesg.service systemd-networkd-wait-online.service \
+  multipathd.service multipathd.socket lvm2-monitor.service; do
+  rm -f "$ROOT/etc/systemd/system/multi-user.target.wants/$s" \
+        "$ROOT/etc/systemd/system/sockets.target.wants/$s" \
+        "$ROOT/etc/systemd/system/paths.target.wants/$s" \
+        "$ROOT/etc/systemd/system/network-online.target.wants/$s" \
+        "$ROOT/etc/systemd/system/graphical.target.wants/$s" 2>/dev/null || true
+  ln -sf /dev/null "$ROOT/etc/systemd/system/$s"
+done
+
+echo "== 日志只写内存（volatile），减少磁盘写入与开机等待"
+mkdir -p "$ROOT/etc/systemd/journald.conf.d"
+cat > "$ROOT/etc/systemd/journald.conf.d/50-kernarium.conf" <<'JOURNAL'
+[Journal]
+Storage=volatile
+RuntimeMaxUse=16M
+JOURNAL
+
+echo "== GPU 3D：确保 ubuntu 用户可访问 /dev/dri/renderD*"
+mkdir -p "$ROOT/etc/udev/rules.d"
+cat > "$ROOT/etc/udev/rules.d/99-kernarium-gpu.rules" <<'UDEV'
+SUBSYSTEM=="drm", KERNEL=="renderD*", GROUP="render", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card*", GROUP="video", MODE="0660"
+UDEV
+
 echo "== 清理镜像身份与临时状态"
 : > "$ROOT/etc/machine-id"
 rm -f "$ROOT/var/lib/dbus/machine-id"
@@ -98,8 +131,10 @@ rm -rf "$ROOT/var/lib/cloud"/* "$ROOT/var/log"/* "$ROOT/var/cache/apt/archives"/
 mkdir -p "$ROOT/var/lib/apt/lists/partial"
 
 cat > "$ROOT/etc/motd" <<'MOTD'
-Ubuntu 26.04.1 LTS (Resolute Raccoon) — arm64, on iOS via Kernarium
+Ubuntu 26.04.1 LTS (Resolute Raccoon) — arm64, on iOS via UbuntuiOS
 用户: ubuntu (sudo) / 密码: 123456     root 密码: 123456
+GPU 3D 已启用（Virtio-GPU: OpenGL/GLES virgl + Vulkan Venus）
+  查看设备: vulkaninfo --summary | eglinfo | dmesg | grep -i virtio_gpu
 MOTD
 chmod 644 "$ROOT/etc/motd"
 
