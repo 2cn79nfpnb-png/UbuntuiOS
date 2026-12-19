@@ -63,7 +63,7 @@
 |---|---|---|
 | CPU：JIT 引擎 | 新增 `Kernarium/Kernarium/JitAcceleration.swift` | 移植 Andarium 的 StikDebug 握手：检测已附加调试器 → `kernarium_runtime_loader_prepare_jit` → 启动 guest 时显式传 `use_jit = JIT(1)`，否则 `GADGETS(2)`。原版从未设 `use_jit`，默认一直跑慢速 gadget 解释器 |
 | 设置页 | 新增「Acceleration」区块 | 显示 JIT 状态（off / preparing / active / needsReopen / failed / waitingForDebugger），提供「Turn on JIT with StikDebug」按钮；`Info.plist` 声明 `stikdebug` scheme；`ContentView` 在打开 / 回到前台 / 启动前自动准备 JIT，准备中点击启动会等它完成而不是退回 gadget |
-| GPU：guest 3D 驱动 | 镜像内置 Mesa 26.2 的 Virtio-GPU 用户态驱动 | `virtio_gpu_dri.so`（virgl：OpenGL 4.6 / GLES 3.2）＋ `libvulkan_virtio.so` + `virtio_icd.json`（Vulkan 1.4 Venus）＋ `mesa-utils-bin`（`eglinfo` / `es2_info` / `vkgears` / `glxinfo`）、`vulkan-tools`（`vulkaninfo`）、`libegl1` / `libgles2` / `libgl1` / `libgbm1` / `libvulkan1` |
+| GPU：guest 3D 驱动 | 镜像内置 Mesa 26.2 的 Virtio-GPU 用户态驱动 | `virtio_gpu_dri.so`（virgl：OpenGL 4.6 / GLES 3.2）＋ `libvulkan_virtio.so` + `virtio_icd.json`（Vulkan 1.4 Venus）；工具：`mesa-utils` + `mesa-utils-bin`（`eglinfo` / `es2_info` / `glxinfo` / `vkgears` 等）、`vulkan-tools`（`vulkaninfo`）、`glmark2-es2-drm` / `glmark2-drm`（DRM 全屏 3D 基准演示）；运行库：`libegl1` / `libgles2` / `libgl1` / `libgbm1` / `libvulkan1` |
 | 启动加速 | 精简 systemd 服务 | 屏蔽 ModemManager、open-vm-tools、lxd、ubuntu-advantage、chrony、udisks2、sysstat、mdmonitor、e2scrub、rsyslog、apport、networkd-wait-online、multipathd、lvm2-monitor 等；journald 改 volatile 只写内存；udev 规则确保 `/dev/dri/renderD*` 对 `render` 组（`ubuntu` 已加入 `render` / `video` / `sudo` / `input` / `audio` 等组）可访问 |
 
 GPU 渲染链路（主机侧沿用 Kernarium，本次补齐 guest 侧）：
@@ -106,6 +106,13 @@ dmesg | grep -i virtio_gpu    # 内核侧 virtio-gpu 探测日志
 ls -l /dev/dri                # 应有 card0 与 renderD128
 ```
 
+**屏幕 3D 实测（在 tty1 控制台运行，会接管全屏显示，`Ctrl+C` 退出）**：
+
+```bash
+sudo glmark2-es2-drm          # GLES2 / virgl 基准测试，屏幕显示旋转场景并输出 fps 与 score
+sudo glmark2-drm              # 桌面 OpenGL / virgl 基准测试
+```
+
 ## 注意事项与已知限制
 
 - **每次启动都是全新的 Ubuntu**：内置 `.img` 以只读方式挂载，可写层（overlay）每次启动都会在临时目录重建，因此在 guest 里安装的软件、创建的文件**不会跨重启保留**。需要持久化时，请把修改好的 ext4 镜像放进 App 的 Documents 并在「设置 → Storage → Root filesystem」中选择它（`.ext4` 镜像同样可启动）；或关注后续对持久 overlay 的支持。
@@ -128,7 +135,7 @@ A：按钮仅在 StikDebug 可被打开（已安装并配置 scheme）且状态�
 A：JIT 可执行内存一个进程只能按一组（guest RAM、vCPU 数）准备一次；改了这两个设置后需从 StikDebug 重新打开 App 重新准备。
 
 **Q：3D 测试看不到 GPU？**  
-A：先在设置里确认 App 已正常启动 guest（`/dev/dri/renderD128` 存在）；`vulkaninfo` 应列出 `Virtio` 相关设备，`eglinfo` 应显示 `virtio_gpu`。若只看到 `llvmpipe` / `swrast` 说明用到了软件回退，检查 `dmesg | grep -i virtio`。
+A：先在设置里确认 App 已正常启动 guest（`/dev/dri/renderD128` 存在）；`vulkaninfo --summary` 应列出 `Virtio` 相关设备，`eglinfo` 的 GBM 平台应显示 `virtio_gpu`，`sudo glmark2-es2-drm` 在 tty1 上应能全屏跑出分数。若只看到 `llvmpipe` / `swrast` 说明用到了软件回退，检查 `dmesg | grep -i virtio_gpu`。
 
 **Q：Actions 构建很慢？**  
 A：完整流水线约 1.5 小时（内核、Apple GPU 运行时、运行时库、Xcode 构建）。仅修改 `README.md` / `docs/` 不会触发构建。
@@ -155,6 +162,7 @@ sudo tools/rootfs/ubuntu/build-ubuntu-img.sh \
 脚本要点：
 
 - 从 `mesa-vulkan-drivers` 中**只抽取** `libvulkan_virtio.so` 与 `virtio_icd.json`，丢弃其余厂商 Vulkan 驱动（约 150 MB）；
+- 完整解包 `mesa-utils`（提供 `eglinfo` / `es2_info` / `glxinfo` / `glxgears` / `vkgears` 等无后缀命令的 symlink）与 `mesa-utils-bin`、`vulkan-tools`、`glmark2-es2-drm`、`glmark2-drm`；
 - `ldconfig -r` 刷新 guest 的 `ld.so.cache`；
 - `ubuntu-kernarium.sh` 负责：主机名/时区（Asia/Shanghai）、`ubuntu` 用户与 `123456` 密码、关闭 cloud-init 与 snapd、systemd-networkd DHCP、串口 + tty1 getty、屏蔽慢服务、journald volatile、`/dev/dri` udev 规则、清理镜像身份与 apt 缓存。
 

@@ -134,7 +134,8 @@ cat > "$ROOT/etc/motd" <<'MOTD'
 Ubuntu 26.04.1 LTS (Resolute Raccoon) — arm64, on iOS via UbuntuiOS
 用户: ubuntu (sudo) / 密码: 123456     root 密码: 123456
 GPU 3D 已启用（Virtio-GPU: OpenGL/GLES virgl + Vulkan Venus）
-  查看设备: vulkaninfo --summary | eglinfo | dmesg | grep -i virtio_gpu
+  查看设备: vulkaninfo --summary | eglinfo | es2_info | dmesg | grep -i virtio_gpu
+  屏幕 3D 演示: sudo glmark2-es2-drm | sudo glmark2-drm   (在 tty1 运行，Ctrl+C 退出)
 MOTD
 chmod 644 "$ROOT/etc/motd"
 

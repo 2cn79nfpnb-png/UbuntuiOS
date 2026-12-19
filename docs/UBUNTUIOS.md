@@ -48,11 +48,10 @@ Kernarium 运行时支持两种用户态执行引擎：gadget 解释器与 JIT�
 `tools/rootfs/ubuntu/build-ubuntu-img.sh` 现在会：
 
 1. 以 rootfs 为 `Dir` 使用宿主 `apt-get`（`APT::Architecture=arm64`）更新索引并 `--download-only` 下载：
-   `libgl1-mesa-dri mesa-vulkan-drivers libegl1 libgles2 libgl1 libgbm1 libvulkan1 mesa-utils vulkan-tools`（含升级 `libdrm2` 等依赖）。
+   `libgl1-mesa-dri mesa-vulkan-drivers libegl1 libgles2 libgl1 libgbm1 libvulkan1 mesa-utils vulkan-tools glmark2-es2-drm glmark2-drm`（含升级 `libdrm2` 等依赖）。
 2. 解包：
    - `mesa-vulkan-drivers` **只抽取** `usr/lib/aarch64-linux-gnu/libvulkan_virtio.so` 与 `usr/share/vulkan/icd.d/virtio_icd.json`，丢弃其余厂商驱动（解包约 150 MB）；
-   - `mesa-utils` 仅为文档包，跳过（工具在 `mesa-utils-bin`）；
-   - 其余包 `dpkg-deb -x` 完整解包。
+   - 其余包（含 `mesa-utils` 的 `eglinfo` / `es2_info` / `glxinfo` / `glxgears` / `vkgears` 等 symlink，以及 `glmark2-es2-drm` / `glmark2-drm` / `glmark2-data`）`dpkg-deb -x` 完整解包。
 3. `ldconfig -r "$WORK/rootfs"` 刷新 guest `ld.so.cache`。
 4. 交给 `ubuntu-kernarium.sh` 做引导策略与清理。
 
@@ -64,7 +63,8 @@ Kernarium 运行时支持两种用户态执行引擎：gadget 解释器与 JIT�
 | `/usr/lib/aarch64-linux-gnu/libgallium-26.2.4-...so` (52 MB) | Mesa Gallium（依赖 `libLLVM.so.22.1` 139 MB 等） |
 | `/usr/lib/aarch64-linux-gnu/libvulkan_virtio.so` (1.7 MB) | Vulkan Venus ICD |
 | `/usr/share/vulkan/icd.d/virtio_icd.json` | Vulkan ICD 描述（api_version 1.4.354） |
-| `/usr/bin/vulkaninfo`、`eglinfo.aarch64-linux-gnu`、`es2_info.aarch64-linux-gnu`、`vkgears.aarch64-linux-gnu` | 验证工具 |
+| `/usr/bin/vulkaninfo`、`eglinfo`→`eglinfo.aarch64-linux-gnu`、`es2_info`→`es2_info.aarch64-linux-gnu`、`glxinfo`、`vkgears` 等 | 验证工具（`mesa-utils` 提供无后缀 symlink） |
+| `/usr/bin/glmark2-es2-drm`、`/usr/bin/glmark2-drm`、`/usr/share/glmark2/` | DRM/GBM 全屏 3D 基准，直接走 virgl，无需 X/Wayland |
 
 内核侧已确认内置：`CONFIG_DRM=y`、`CONFIG_DRM_VIRTIO_GPU=y`、`CONFIG_DRM_VIRTIO_GPU_KMS=y`、`CONFIG_DEVTMPFS=y`。
 
@@ -100,6 +100,8 @@ dmesg | grep -i virtio_gpu               # 驱动探测与 features
 vulkaninfo --summary                     # Vulkan 设备：Virtio / Venus
 eglinfo                                  # GBM / Wayland / X11 平台驱动：virtio_gpu
 es2_info                                 # GLES 版本与扩展
+sudo glmark2-es2-drm                     # tty1 全屏 3D 基准（GLES2/virgl），Ctrl+C 退出
+sudo glmark2-drm                         # tty1 全屏 3D 基准（OpenGL/virgl）
 cat /etc/systemd/system/ModemManager.service   # -> /dev/null（已屏蔽）
 ```
 
@@ -107,7 +109,9 @@ cat /etc/systemd/system/ModemManager.service   # -> /dev/null（已屏蔽）
 
 | 现象 | 原因 / 处理 |
 |---|---|
+| `eglinfo` / `es2_info`: command not found | 旧镜像缺少 `mesa-utils` 的 symlink（已修复），可用带架构后缀的 `eglinfo.aarch64-linux-gnu` 或换新 IPA |
 | `vulkaninfo` 报 `Found no drivers!` | ICD 未加载：确认 `/usr/share/vulkan/icd.d/virtio_icd.json` 存在且 `libvulkan_virtio.so` 可读 |
+| `glmark2-es2-drm` 打不开 DRM | 需在 tty1 用 `sudo` 运行（需要 DRM master；串口/非控制台会话下无法直接拿显示） |
 | 只看到 `llvmpipe` / `swrast` | 未走 virtio-gpu：确认 `/dev/dri/renderD128` 存在、`ubuntu` 在 `render` 组、udev 规则生效 |
 | JIT 一直是 `off` | 未安装 StikDebug、未从 StikDebug 启动、或 Release 下设置了 `UBUNTUIOS_JIT_DEBUGGER=0` |
 | JIT `needsReopen` | 修改了 guest RAM / vCPU 数，从 StikDebug 重新打开 App |

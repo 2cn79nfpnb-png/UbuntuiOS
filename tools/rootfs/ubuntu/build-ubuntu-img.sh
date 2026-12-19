@@ -45,7 +45,7 @@ APT_OPTS=(
 apt-get "${APT_OPTS[@]}" update
 apt-get "${APT_OPTS[@]}" -y --download-only --no-install-recommends install \
   libgl1-mesa-dri mesa-vulkan-drivers libegl1 libgles2 libgl1 libgbm1 \
-  libvulkan1 mesa-utils vulkan-tools
+  libvulkan1 mesa-utils vulkan-tools glmark2-es2-drm glmark2-drm
 DEBS="$WORK/rootfs/var/cache/apt/archives"
 for deb in "$DEBS"/*.deb; do
   case "$(basename "$deb")" in
@@ -54,9 +54,6 @@ for deb in "$DEBS"/*.deb; do
       dpkg-deb --fsys-tarfile "$deb" | tar -x -C "$WORK/rootfs" \
         ./usr/lib/aarch64-linux-gnu/libvulkan_virtio.so \
         ./usr/share/vulkan/icd.d/virtio_icd.json
-      ;;
-    mesa-utils_*)
-      # 只是文档包；glxinfo/eglinfo/es2_info/vkgears 在 mesa-utils-bin
       ;;
     *)
       dpkg-deb -x "$deb" "$WORK/rootfs"
