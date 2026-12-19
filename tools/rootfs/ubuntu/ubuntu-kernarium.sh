@@ -130,13 +130,37 @@ rm -rf "$ROOT/var/lib/cloud"/* "$ROOT/var/log"/* "$ROOT/var/cache/apt/archives"/
        "$ROOT/var/lib/apt/lists"/* "$ROOT/tmp"/* 2>/dev/null || true
 mkdir -p "$ROOT/var/lib/apt/lists/partial"
 
-cat > "$ROOT/etc/motd" <<'MOTD'
-Ubuntu 26.04.1 LTS (Resolute Raccoon) — arm64, on iOS via UbuntuiOS
-用户: ubuntu (sudo) / 密码: 123456     root 密码: 123456
-GPU 3D 已启用（Virtio-GPU: OpenGL/GLES virgl + Vulkan Venus）
-  查看设备: vulkaninfo --summary | eglinfo | es2_info | dmesg | grep -i virtio_gpu
-  屏幕 3D 演示: sudo glmark2-es2-drm | sudo glmark2-drm   (在 tty1 运行，Ctrl+C 退出)
+echo "== 终端界面美化：UbuntuiOS 彩色登录横幅与 MOTD"
+if [ -d "$ROOT/etc/update-motd.d" ]; then
+  for f in 10-help-text 50-motd-news 85-fwupd 90-updates-available \
+    91-contract-ua-esm-status 91-release-upgrade 92-unattended-upgrades \
+    95-hwe-eol 97-overlayroot 98-fsck-at-reboot 98-reboot-required; do
+    chmod -x "$ROOT/etc/update-motd.d/$f" 2>/dev/null || true
+  done
+  rm -f "$ROOT/etc/update-motd.d/50-landscape-sysinfo"
+  rm -f "$ROOT/etc/update-motd.d/00-header"
+fi
+mkdir -p "$ROOT/etc/update-motd.d"
+cat > "$ROOT/etc/update-motd.d/00-ubuntui" <<'BANNER'
+#!/bin/sh
+printf '%b\n' \
+"\033[1;38;2;233;84;32m  UbuntuiOS\033[0m \033[1;38;2;255;255;255mUbuntu 26.04.1 LTS\033[0m \033[2mResolute Raccoon · arm64 · on iOS\033[0m" \
+"\033[2m  ────────────────────────────────────────────────────────────\033[0m" \
+"  \033[1;38;2;233;84;32m●\033[0m 内核 $(uname -r)   GPU \033[38;2;160;230;175mVirtio-GPU 3D 已启用\033[0m \033[2m(virgl + Vulkan Venus)\033[0m" \
+""
+BANNER
+chmod 755 "$ROOT/etc/update-motd.d/00-ubuntui"
+
+cat > "$ROOT/etc/motd.in" <<'MOTD'
+\033[1;38;2;233;84;32m  ●\033[0m 用户 \033[1mubuntu\033[0m (sudo)   密码 \033[1m123456\033[0m   root 密码 \033[1m123456\033[0m
+\033[1;38;2;233;84;32m  ●\033[0m 查看设备  \033[1mvulkaninfo --summary\033[0m | \033[1meglinfo\033[0m | \033[1mes2_info\033[0m | dmesg | grep -i virtio_gpu
+\033[1;38;2;233;84;32m  ●\033[0m 屏幕 3D   \033[1msudo glmark2-es2-drm\033[0m | \033[1msudo glmark2-drm\033[0m  \033[2m(tty1 · Ctrl+C 退出)\033[0m
 MOTD
+printf '%b\n' "$(cat "$ROOT/etc/motd.in")" > "$ROOT/etc/motd"
+rm -f "$ROOT/etc/motd.in"
 chmod 644 "$ROOT/etc/motd"
+
+printf '%b\n' "\033[1;38;2;233;84;32mUbuntuiOS\033[0m \033[1;38;2;255;255;255mUbuntu 26.04.1 LTS\033[0m \033[2m· arm64 · on iOS\033[0m" "\033[2m\l\033[0m" "" > "$ROOT/etc/issue"
+chmod 644 "$ROOT/etc/issue"
 
 echo "== 完成: $ROOT"

@@ -72,7 +72,15 @@ struct EmulatorSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Hardware") {
+                Section {
+                    SettingsHeroCard()
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                }
+                .listSectionSpacing(12)
+
+                Section {
                     Toggle("Retina mode", isOn: $configuration.retinaMode)
                         .accessibilityIdentifier("retinaModeToggle")
 
@@ -133,13 +141,22 @@ struct EmulatorSettingsView: View {
                         in: EmulatorConfiguration.overlaySizeRangeGiB
                     )
                     .accessibilityIdentifier("overlaySizeStepper")
+                } header: {
+                    SettingsSectionHeader(title: "Hardware", systemName: "cpu")
                 }
 
-                Section("Acceleration") {
-                    Text(jitStatusText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("jitStatusText")
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Circle()
+                            .fill(jitStatusColor)
+                            .frame(width: 8, height: 8)
+                            .padding(.top, 5)
+                            .accessibilityHidden(true)
+                        Text(jitStatusText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("jitStatusText")
+                    }
 
                     if jit.canOpenStikDebug,
                         jit.state == .off || jit.state == .waitingForDebugger {
@@ -149,12 +166,16 @@ struct EmulatorSettingsView: View {
                         .disabled(jit.state == .waitingForDebugger)
                         .accessibilityIdentifier("turnOnJITButton")
                     }
+                } header: {
+                    SettingsSectionHeader(
+                        title: "Acceleration", systemName: "bolt.fill"
+                    )
                 }
 
                 // Unlike the rest of the form this applies at once, whatever
                 // Save or Cancel does: turning it on is when iOS asks for
                 // access (see MicrophoneSetting).
-                Section("Microphone") {
+                Section {
                     Toggle(
                         "Microphone",
                         isOn: Binding(
@@ -183,9 +204,13 @@ struct EmulatorSettingsView: View {
                         }
                         .accessibilityIdentifier("microphoneOpenSettingsButton")
                     }
+                } header: {
+                    SettingsSectionHeader(
+                        title: "Microphone", systemName: "mic.fill"
+                    )
                 }
 
-                Section("Storage") {
+                Section {
                     Picker(
                         "Root filesystem",
                         selection: $configuration.rootfsFilename
@@ -219,9 +244,13 @@ struct EmulatorSettingsView: View {
                         "EROFS images and .\(GuestBundle.pathExtension) " +
                         "guest bundles are loaded from Documents."
                     )
+                } header: {
+                    SettingsSectionHeader(
+                        title: "Storage", systemName: "internaldrive"
+                    )
                 }
 
-                Section("Background") {
+                Section {
                     Picker(
                         "When Kernarium is in the background",
                         selection: $backgroundMode
@@ -235,6 +264,11 @@ struct EmulatorSettingsView: View {
                     Text(backgroundMode.explanation)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                } header: {
+                    SettingsSectionHeader(
+                        title: "Background",
+                        systemName: "circle.lefthalf.filled"
+                    )
                 }
                 .onChange(of: configuration.rootfsFilename) { _, filename in
                     let background = BackgroundSettings(defaults: defaults)
@@ -263,6 +297,19 @@ struct EmulatorSettingsView: View {
                     .accessibilityIdentifier("settingsSaveButton")
                 }
             }
+        }
+    }
+
+    private var jitStatusColor: Color {
+        switch jit.state {
+        case .active:
+            return .green
+        case .preparing, .waitingForDebugger:
+            return UbuntuiOSTheme.lightOrange
+        case .failed, .needsReopen:
+            return .orange
+        case .off:
+            return .gray
         }
     }
 

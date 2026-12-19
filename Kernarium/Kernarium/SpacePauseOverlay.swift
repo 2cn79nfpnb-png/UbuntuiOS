@@ -19,10 +19,17 @@ struct SpacePauseOverlay: View {
         ZStack {
             Color.black.opacity(0.32).ignoresSafeArea()
             VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                HStack(alignment: .center, spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.title3)
-                        .foregroundStyle(Color.orange)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(UbuntuiOSTheme.brandGradient, in: Circle())
+                        .shadow(
+                            color: UbuntuiOSTheme.orange.opacity(0.35),
+                            radius: 6,
+                            y: 3
+                        )
                         .accessibilityHidden(true)
                     Text(pause.title)
                         .font(.title3.weight(.bold))

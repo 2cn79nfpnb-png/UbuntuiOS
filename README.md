@@ -55,6 +55,8 @@
 4. 网络：systemd-networkd + netplan 自动 DHCP（slirp），`ip a` 应看到 `10.0.2.15` 左右地址，外部网络直接可用。
 5. CLI 常用：`sudo apt update`、`uname -a`、`free -h`、`nproc`。
 
+**界面**：Ubuntu 橙新 App 图标（含深色 / 着色变体）、深紫启动页、设置页顶部品牌卡片（3D GPU / CPU JIT / ext4 徽标）＋分节图标＋JIT 状态指示灯、玻璃卡片式提示与暂停面板；guest 终端登录带彩色 `UbuntuiOS` 横幅与彩色 MOTD（已关闭 Ubuntu 云镜像的新闻/广告类 motd 脚本）。
+
 ## 加速特性
 
 相比原版 Kernarium，本 fork 做了四类提速：

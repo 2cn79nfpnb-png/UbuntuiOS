@@ -49,6 +49,12 @@ struct ContentView: View {
                     .allowsHitTesting(guestViewMode == .serialConsole)
                     .accessibilityHidden(guestViewMode != .serialConsole)
 
+                if launcher.phase == .idle, launcher.memoryRefusal == nil,
+                    launcher.startShortage == nil {
+                    BootSplashView()
+                        .padding()
+                }
+
                 if let refusal = launcher.memoryRefusal {
                     MemoryRefusalNotice(
                         reason: refusal,
@@ -296,6 +302,8 @@ struct ContentView: View {
 
     private func floatingIcon(systemName: String) -> some View {
         Image(systemName: systemName)
+            .font(.system(size: 15, weight: .semibold))
+            .symbolRenderingMode(.hierarchical)
             .frame(
                 width: FloatingControlMetrics.buttonSide,
                 height: FloatingControlMetrics.buttonSide
@@ -488,8 +496,10 @@ private struct GuestRestartingBadge: View {
     var body: some View {
         HStack(spacing: 8) {
             ProgressView()
+                .controlSize(.small)
+                .tint(UbuntuiOSTheme.lightOrange)
             Text("Restarting")
-                .font(.subheadline)
+                .font(.subheadline.weight(.medium))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -594,24 +604,40 @@ private struct GuestNoticeCard: View {
     var footer: String?
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             Image(systemName: systemName)
-                .font(.title)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 54, height: 54)
+                .background(UbuntuiOSTheme.brandGradient, in: Circle())
+                .shadow(
+                    color: UbuntuiOSTheme.orange.opacity(0.35),
+                    radius: 8,
+                    y: 4
+                )
+                .accessibilityHidden(true)
             Text(title)
                 .font(.headline)
+                .multilineTextAlignment(.center)
             Text(message)
                 .font(.subheadline)
                 .foregroundStyle(messageStyle)
                 .multilineTextAlignment(.center)
             if let footer {
                 Text(footer)
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(UbuntuiOSTheme.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        UbuntuiOSTheme.orange.opacity(0.12),
+                        in: Capsule()
+                    )
             }
         }
         .padding(20)
         .frame(maxWidth: 320)
-        .glassEffect(.regular, in: .rect(cornerRadius: 20))
+        .glassEffect(.regular, in: .rect(cornerRadius: 24))
     }
 }
 
