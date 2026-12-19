@@ -1,30 +1,125 @@
-# UbuntuiOS
+# UbuntuiOS 技术说明
 
-Ubuntu 26.04.1 LTS (arm64) 在 iPhone/iPad 上的移植版（基于 Kernarium），内置 ext4 镜像，开箱即用。
+本文记录 UbuntuiOS（Kernarium 的 Ubuntu 移植 fork）的加速实现、镜像构成、验证方法与排错。
 
-- 应用名：**UbuntuiOS**
-- 默认账号：`ubuntu` / `123456`（root 密码同为 `123456`）
-- 内置镜像：`ubuntu-26.04.1-arm64-kernarium.img`（首启复制到 Documents）
+## 1. 应用层：JIT 引擎（CPU 加速）
 
-## 加速（本 fork 的新增）
+### 背景
 
-1. **CPU：JIT 引擎（StikDebug）**
-   - 设置页 → Acceleration：显示 JIT 状态，可一键「Turn on JIT with StikDebug」。
-   - 也可直接用 StikDebug 以 `universal.js` 启动 UbuntuiOS；App 检测到调试器后自动调用
-     `kernarium_runtime_loader_prepare_jit`，并在启动 guest 时显式传入
-     `use_jit = KERNARIUM_RUNTIME_ENGINE_JIT`（无 JIT 时显式传 gadgets=2）。
-   - 环境变量 `UBUNTUIOS_JIT_DEBUGGER=0` 可强制关闭（`=1` 在 Debug 构建启用）。
-2. **GPU：guest 端 3D 驱动（Virtio-GPU）**
-   - 镜像内已装 Mesa 26.2：`virtio_gpu_dri.so`（virgl：OpenGL 4.6 / GLES 3.2）
-     与 `libvulkan_virtio.so` + `virtio_icd.json`（Vulkan 1.4 Venus）。
-   - 主机侧沿用 Kernarium：vhost-user virglrenderer → Mesa Zink over KosmicKrisp → Metal。
-   - 验证命令：`vulkaninfo --summary`、`eglinfo`、`es2_info`、`dmesg | grep -i virtio_gpu`。
-3. **启动：精简 systemd 服务**
-   - 屏蔽 ModemManager / open-vm-tools / lxd / ua / chrony / udisks2 / sysstat /
-     mdmonitor / e2scrub / rsyslog / apport / networkd-wait-online 等；
-     journald 改为 volatile（只写内存）。
+Kernarium 运行时支持两种用户态执行引擎：gadget 解释器与 JIT。iOS 真机没有 `MAP_JIT`，JIT 可执行内存必须由附加的调试器（StikDebug + `universal.js`）通过 `brk #0xf00d` 握手批准，且一个进程只能按一组 `(guest_memory_mib, guest_processor_count)` 准备一次。原版 App 的 `kernarium_runtime_boot` 从未填写 `use_jit`（默认 `UNSTATED`），也不调用 `prepare_jit`，因此设备上实际一直运行 gadget 引擎。
 
-## 构建
+### 实现
 
-GitHub Actions：`.github/workflows/build-kernarium-ipa.yml`
-产物：`Kernarium-unsigned-ipa`（未签名 IPA，需自签安装）。
+新增 `Kernarium/Kernarium/JitAcceleration.swift`（`@MainActor ObservableObject` 单例）：
+
+- 环境门控：`UBUNTUIOS_JIT_DEBUGGER`。Release 默认启用（`!= "0"`），Debug 默认关闭（需 `= "1"`）；模拟器 `isAvailable == false`。
+- `currentLaunch()`：读取 `EmulatorConfiguration.load()` 与 `RootfsImage.selection`，得到当前选中的 flavor（`linux = 0` / `android = 1`）与 `Shape(memoryMiB, vCPUCount)`。
+- `prepareIfAttached(flavor:shape:)`：
+  - `kernarium_runtime_loader_debugger_attached()` 判断是否已被调试器附加（`sysctl` 的 `P_TRACED`）；
+  - 若已附加且尚未准备/失败，在 `Task.detached`（非主线程，符合 `prepare_jit` 要求）依次调用 `kernarium_runtime_loader_select(flavor)` 与 `kernarium_runtime_loader_prepare_jit(1, memoryMiB, vCPUCount)`；
+  - 返回值映射：`0 READY` / `4 OTHER_SETTINGS` → 已准备；`2 NO_DEBUGGER` → 可稍后重试；其余 → 本进程失败。
+- `nextStartUsesJIT(for:)`：只有当已准备且 `kernarium_runtime_loader_jit_matches_prepared(mem, vCPU) != 0` 时返回 true。
+- `turnOnWithStikDebug()`：拼出 `stikdebug://enable-jit?bundle-id=<实际 bundle id>&pid=<pid>&script-name=universal.js`（bundle id 运行时读取，兼容自签重签名），调用 `UIApplication.open`，随后每 500ms 轮询调试器附加，最长 90 秒。
+
+### 启动路径接入（`ContentView.swift`）
+
+- `ContentView`：`.task` 与 `scenePhase == .active` 时调用 `prepareIfAttached()`。
+- `EmulatorLauncher.start(view:geometry:)`：
+  - 计算 `shape`，调用 `prepareIfAttached(flavor:shape:)`；
+  - 若 `isPreparing(for: shape)`，置 `waitingForJIT` 并记录 `pendingStart`，等 `waitForPreparation()` 完成后自动重新进入 `start`，避免用户在准备期间点启动而退回 gadget；
+  - 通过 `nextStartUsesJIT(for: shape)` 决定引擎，`runGuest` 中显式写 `request.use_jit = JIT(1)` 或 `GADGETS(2)`。
+- 设置页（`EmulatorSettingsView.swift`）：「Acceleration」区块展示状态文字与「Turn on JIT with StikDebug」按钮；`Info.plist` 新增 `LSApplicationQueriesSchemes: stikdebug`。
+
+### 状态机
+
+| 状态 | 触发条件 |
+|---|---|
+| `off` | 未附加调试器 / 未启用 / 模拟器 |
+| `preparing` | 准备任务进行中 |
+| `active` | 已准备且 `jit_matches_prepared` 为真 |
+| `needsReopen` | 已准备但 shape 与当前配置不符（改了 RAM/vCPU） |
+| `failed` | 准备失败（本进程不再重试） |
+| `waitingForDebugger` | 已调用 StikDebug，等待附加 |
+
+## 2. 客户机 3D 驱动（GPU 加速）
+
+主机侧原版 Kernarium 已具备完整路径：Virtio-GPU → vhost-user → virglrenderer → Mesa Zink over KosmicKrisp → MTLTexture → UIKit，Vulkan 1.4（Venus）与 OpenGL 4.6 / GLES 3.2 由主机提供。原内置 Ubuntu 镜像缺少 guest 用户态驱动（无 `dri/`、无 Vulkan ICD、无 libGL/libEGL/libvulkan），故 3D 实际不可用。
+
+`tools/rootfs/ubuntu/build-ubuntu-img.sh` 现在会：
+
+1. 以 rootfs 为 `Dir` 使用宿主 `apt-get`（`APT::Architecture=arm64`）更新索引并 `--download-only` 下载：
+   `libgl1-mesa-dri mesa-vulkan-drivers libegl1 libgles2 libgl1 libgbm1 libvulkan1 mesa-utils vulkan-tools`（含升级 `libdrm2` 等依赖）。
+2. 解包：
+   - `mesa-vulkan-drivers` **只抽取** `usr/lib/aarch64-linux-gnu/libvulkan_virtio.so` 与 `usr/share/vulkan/icd.d/virtio_icd.json`，丢弃其余厂商驱动（解包约 150 MB）；
+   - `mesa-utils` 仅为文档包，跳过（工具在 `mesa-utils-bin`）；
+   - 其余包 `dpkg-deb -x` 完整解包。
+3. `ldconfig -r "$WORK/rootfs"` 刷新 guest `ld.so.cache`。
+4. 交给 `ubuntu-kernarium.sh` 做引导策略与清理。
+
+最终镜像内关键文件（CI 产物已验证）：
+
+| 文件 | 说明 |
+|---|---|
+| `/usr/lib/aarch64-linux-gnu/dri/virtio_gpu_dri.so` → `libdril_dri.so` (133 KB) | Mesa virgl DRI 驱动（OpenGL 4.6 / GLES 3.2） |
+| `/usr/lib/aarch64-linux-gnu/libgallium-26.2.4-...so` (52 MB) | Mesa Gallium（依赖 `libLLVM.so.22.1` 139 MB 等） |
+| `/usr/lib/aarch64-linux-gnu/libvulkan_virtio.so` (1.7 MB) | Vulkan Venus ICD |
+| `/usr/share/vulkan/icd.d/virtio_icd.json` | Vulkan ICD 描述（api_version 1.4.354） |
+| `/usr/bin/vulkaninfo`、`eglinfo.aarch64-linux-gnu`、`es2_info.aarch64-linux-gnu`、`vkgears.aarch64-linux-gnu` | 验证工具 |
+
+内核侧已确认内置：`CONFIG_DRM=y`、`CONFIG_DRM_VIRTIO_GPU=y`、`CONFIG_DRM_VIRTIO_GPU_KMS=y`、`CONFIG_DEVTMPFS=y`。
+
+## 3. 启动加速（镜像策略 `ubuntu-kernarium.sh`）
+
+- 关闭：cloud-init、snapd 全套单元、在线自动更新（apt-daily / unattended-upgrades / motd-news 等计时器）。
+- 屏蔽：`ModemManager`、`open-vm-tools`、`vgauth`、`lxd-installer.socket`、`ubuntu-advantage`、`ua-reboot-cmds`、`networkd-dispatcher`、`chrony/chronyd`、`secureboot-db`、`udisks2`、`sysstat`、`mdmonitor` 系列、`e2scrub_reap`、`iscsi/iscsid`、`dm-event`、`uuidd.socket`、`apport` 系列、`rsyslog`、`dmesg.service`、`systemd-networkd-wait-online`、`multipathd`、`lvm2-monitor`。
+- `systemd-journald`：`Storage=volatile`、`RuntimeMaxUse=16M`（日志只写内存）。
+- udev 规则 `/etc/udev/rules.d/99-kernarium-gpu.rules`：`renderD*` → `GROUP="render" MODE="0666"`，`card*` → `GROUP="video" MODE="0660"`；`ubuntu` 已在 `render` / `video` 组（同时加入 `sudo` / `input` / `audio` / `plugdev` / `adm`）。
+- 保留：`serial-getty@ttyS0`、`serial-getty@hvc0`、`getty@tty1`；`systemd-networkd` + netplan DHCP（`en*` / `eth*`）。
+- 账户与网络：`ubuntu` 与 `root` 密码均为 `123456`（SHA-512 crypt）；时区 `Asia/Shanghai`；`/etc/resolv.conf` 指向 `10.0.2.3` 与 `1.1.1.1`。
+
+## 4. 验证与排错
+
+### 本地校验镜像（无需启动）
+
+```bash
+IMG=ubuntu-26.04.1-arm64-kernarium.img
+sudo debugfs -R "ls -l /usr/lib/aarch64-linux-gnu/dri" "$IMG"
+sudo debugfs -R "stat /usr/lib/aarch64-linux-gnu/libvulkan_virtio.so" "$IMG"
+sudo debugfs -R "cat /usr/share/vulkan/icd.d/virtio_icd.json" "$IMG"
+sudo debugfs -R "cat /etc/shadow" "$IMG"
+sudo debugfs -R "cat /etc/systemd/journald.conf.d/50-kernarium.conf" "$IMG"
+```
+
+x86_64 主机上还可用 `qemu-aarch64-static -L rootfs` 运行 `vulkaninfo` / `eglinfo` 验证动态链接（`VK_ICD_FILENAMES` 指向解包后的 `virtio_icd.json` 可验证 `libvulkan_virtio.so` 依赖完整）。
+
+### 客户机内验证
+
+```bash
+ls -l /dev/dri                           # card0 + renderD128
+dmesg | grep -i virtio_gpu               # 驱动探测与 features
+vulkaninfo --summary                     # Vulkan 设备：Virtio / Venus
+eglinfo                                  # GBM / Wayland / X11 平台驱动：virtio_gpu
+es2_info                                 # GLES 版本与扩展
+cat /etc/systemd/system/ModemManager.service   # -> /dev/null（已屏蔽）
+```
+
+### 常见现象
+
+| 现象 | 原因 / 处理 |
+|---|---|
+| `vulkaninfo` 报 `Found no drivers!` | ICD 未加载：确认 `/usr/share/vulkan/icd.d/virtio_icd.json` 存在且 `libvulkan_virtio.so` 可读 |
+| 只看到 `llvmpipe` / `swrast` | 未走 virtio-gpu：确认 `/dev/dri/renderD128` 存在、`ubuntu` 在 `render` 组、udev 规则生效 |
+| JIT 一直是 `off` | 未安装 StikDebug、未从 StikDebug 启动、或 Release 下设置了 `UBUNTUIOS_JIT_DEBUGGER=0` |
+| JIT `needsReopen` | 修改了 guest RAM / vCPU 数，从 StikDebug 重新打开 App |
+| 登录失败 | 确认小写 `ubuntu` / `123456`；旧版残留的 Documents 旧镜像不会被覆盖，需重装或删除旧 `.img` |
+| 改动重启后丢失 | 内置镜像按只读 + 每次重建的临时 overlay 启动，属 Kernarium 现有行为；持久化请使用自定义镜像放入 Documents 并在设置中选择 |
+
+## 5. 构建产物
+
+| Artifact | 内容 |
+|---|---|
+| `boot-base-aarch64` | `uml-boot-base-aarch64.cpio.gz` |
+| `ubuntu-rootfs-img` | `ubuntu-26.04.1-arm64-kernarium.img`（本次构建：2.1 GB，sha256 `1a23765c3705b08ec7fd9b07a5d16be6a6dd480563e81a67d13b8d06365c8c5e`） |
+| `Kernarium-unsigned-ipa` | `Kernarium-unsigned.ipa`（约 480 MB）+ `sha256.txt`（本次构建：`3b2d9183bf15a9f074cee488604b1c4e80d3ecea2c1c5cc6d211f58d51c745bd`） |
+
+`ipa` job 通过 `fileSystemSynchronizedGroups` 自动收录新增的 `JitAcceleration.swift` 与内置 `.img`，无需手改 `project.pbxproj`。
