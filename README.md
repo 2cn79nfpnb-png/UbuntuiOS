@@ -9,7 +9,7 @@
 | 应用名 | UbuntuiOS（Bundle ID `com.imxieyi.Kernarium`，兼容原版） |
 | 客户机系统 | Ubuntu 26.04.1 LTS，arm64，内核 Mainline 6.18 LTS（User-mode Linux） |
 | 默认账号 | `ubuntu` / `123456`（可 `sudo`）；`root` / `123456` |
-| 内置镜像 | `ubuntu-26.04.1-arm64-kernarium.img`（2.1 GB，含 Mesa 3D 驱动） |
+| 内置镜像 | `ubuntu-26.04.1-arm64-kernarium.ext4`（2.1 GB，含 Mesa 3D 驱动） |
 | 最低系统 | iOS 26.0，arm64 真机（iPhone / iPad） |
 | 安装包 | 未签名 IPA（约 480 MB），用 SideStore / AltStore 自签安装 |
 | 许可 | GPL-2.0-or-later（见 [`LICENSES/`](LICENSES/)） |
@@ -117,7 +117,7 @@ sudo glmark2-drm              # 桌面 OpenGL / virgl 基准测试
 
 ## 注意事项与已知限制
 
-- **每次启动都是全新的 Ubuntu**：内置 `.img` 以只读方式挂载，可写层（overlay）每次启动都会在临时目录重建，因此在 guest 里安装的软件、创建的文件**不会跨重启保留**。需要持久化时，请把修改好的 ext4 镜像放进 App 的 Documents 并在「设置 → Storage → Root filesystem」中选择它（`.ext4` 镜像同样可启动）；或关注后续对持久 overlay 的支持。
+- **每次启动都是全新的 Ubuntu**：内置 `.ext4` 以只读方式挂载，可写层（overlay）每次启动都会在临时目录重建，因此在 guest 里安装的软件、创建的文件**不会跨重启保留**。需要持久化时，请把修改好的 ext4 镜像放进 App 的 Documents 并在「设置 → Storage → Root filesystem」中选择它（`.ext4` 镜像同样可启动）；或关注后续对持久 overlay 的支持。
 - **无预装桌面环境**：镜像默认是多用户命令行（tty1 framebuffer 控制台 + ttyS0 串口），没有安装 GNOME / Xorg / Wayland 合成器；3D 驱动、EGL/GLES/Vulkan 运行时和 Mesa 测试工具已经就绪，可直接用 `vulkaninfo` / `eglinfo` 验证或自行 `apt install` 桌面组件（注意上面的不持久限制）。
 - **镜像较大**：内置镜像 2.1 GB，首次启动复制需要一些时间；请保证设备有 10 GB 以上空间。
 - **仅真机**：JIT 依赖 StikDebug 调试器附加，模拟器不支持；App 在模拟器上会回退 gadget 且不显示 JIT 功能。
@@ -128,7 +128,7 @@ sudo glmark2-drm              # 桌面 OpenGL / virgl 基准测试
 ## 常见问题
 
 **Q：登录提示 Login incorrect？**  
-A：确认用小写 `ubuntu`，密码 `123456`；若从历史镜像升级，请用新 IPA 内置的镜像（首启只会复制一次，若之前装过旧版需删除 App 重装或删掉 Documents 里的旧 `.img`）。
+A：确认用小写 `ubuntu`，密码 `123456`；若从历史镜像升级，请用新 IPA 内置的镜像（首启只会复制一次，新版会自动清理 Documents 中旧版残留的 `.img` 并重新复制 `.ext4`）。
 
 **Q：设置页没有「Turn on JIT with StikDebug」按钮？**  
 A：按钮仅在 StikDebug 可被打开（已安装并配置 scheme）且状态为 `off` 时显示；未安装 StikDebug 时可用「从 StikDebug 启动」的方式。App 是未签名自签包时，`bundle-id` 为重新签名后的实际 ID，App 运行时自动读取，无需手动配置。

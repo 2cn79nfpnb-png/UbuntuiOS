@@ -139,14 +139,41 @@ final class JitAcceleration: ObservableObject {
             self.preparation = nil
             self.refreshState()
             print("UbuntuiOS: JIT prepare answer \(answer)")
+            SystemLog.shared.append("Kernarium: JIT prepare answer \(answer)")
         }
     }
 
-    /// Waits for an in-flight preparation, if any.
-    func waitForPreparation() async {
-        if let work = preparation {
-            await work.value
+    /// Waits for an in-flight preparation, if any. A debugger that accepted
+    /// the attachment but never finishes the handshake must not leave the
+    /// application waiting forever: after `timeoutSeconds` the preparation is
+    /// abandoned and the guest boots on the gadget engine.
+    @discardableResult
+    func waitForPreparation(timeoutSeconds: TimeInterval = 15) async -> Bool {
+        guard let work = preparation else { return true }
+        let finished = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await work.value
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(timeoutSeconds * 1_000_000_000)
+                )
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
         }
+        if !finished {
+            preparation = nil
+            failed = true
+            refreshState()
+            let message = "Kernarium: JIT preparation timed out after \(Int(timeoutSeconds))s; booting on the gadget engine"
+            print(message)
+            SystemLog.shared.append(message)
+        }
+        return finished
     }
 
     /// Whether a start should wait for the preparation in flight.

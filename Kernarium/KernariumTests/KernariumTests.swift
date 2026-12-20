@@ -28,7 +28,7 @@ struct KernariumTests {
     @MainActor
     func floatingControlsAndSpecialKeysHaveExpectedGeometryAndCodes() {
         #expect(FloatingControlMetrics.buttonSide == 32)
-        #expect(GuestViewMode.defaultMode == .framebuffer)
+        #expect(GuestViewMode.defaultMode == .serialConsole)
         #expect(UIImage(systemName: "terminal") != nil)
         #expect(UIImage(systemName: "display") != nil)
         #expect(GuestSpecialKey.power.code == 116)

@@ -269,9 +269,24 @@ struct EmulatorConfiguration: Equatable {
             AndroidBootMode.environmentKey
         ].flatMap { AndroidBootMode(environmentValue: $0) }
 
-        let rootfsFilename = RootfsImage.validatedFilename(
+        var rootfsFilename = RootfsImage.validatedFilename(
             storedRootfsFilename
         ) ?? RootfsImage.defaultFilename
+        // A stored name may point to an image removed by an update or an
+        // earlier install; use the bundled image when it is on disk instead
+        // of refusing to start forever.
+        if RootfsImage.selection(
+            named: rootfsFilename, in: documentsDirectory
+        ) == nil,
+           rootfsFilename != RootfsImage.defaultFilename,
+           RootfsImage.selection(
+               named: RootfsImage.defaultFilename, in: documentsDirectory
+           ) != nil {
+            SystemLog.shared.append(
+                "UbuntuiOS: configured image \(rootfsFilename) is missing; using \(RootfsImage.defaultFilename)"
+            )
+            rootfsFilename = RootfsImage.defaultFilename
+        }
 
         let vCPUCount = environmentVCPUCount ?? min(
             max(storedVCPUCount, 1), maximumVCPUCount
@@ -415,7 +430,7 @@ enum RootfsImage {
     /// The Ubuntu 26.04.1 arm64 image built from the official cloud rootfs
     /// (see Ubuntu26-iOS/README.md). It applies only while the settings store
     /// no name: a stored name, `rootfs.erofs` included, is kept.
-    static let defaultFilename = "ubuntu-26.04.1-arm64-kernarium.img"
+    static let defaultFilename = "ubuntu-26.04.1-arm64-kernarium.ext4"
     static let environmentKey = "KERNARIUM_ROOTFS"
 
     nonisolated static var documentsDirectory: URL {
@@ -430,18 +445,68 @@ enum RootfsImage {
     /// needed because the bundle is read-only and the guest disk must be
     /// writable; an existing Documents image (a user import or prior state)
     /// is never overwritten.
+    @discardableResult
     static func installBundledImageIfNeeded(
         fileManager: FileManager = .default
-    ) {
+    ) -> String? {
         let filename = defaultFilename
         let target = documentsDirectory.appendingPathComponent(filename)
-        guard !fileManager.fileExists(atPath: target.path) else { return }
         let stem = (filename as NSString).deletingPathExtension
         let ext = (filename as NSString).pathExtension
         guard let source = Bundle.main.url(forResource: stem, withExtension: ext) else {
-            return
+            let message = "UbuntuiOS: bundled image \(filename) is missing from the app bundle"
+            SystemLog.shared.append(message)
+            return message
         }
-        try? fileManager.copyItem(at: source, to: target)
+        let sourceAttributes = try? fileManager.attributesOfItem(atPath: source.path)
+        let sourceSize = (sourceAttributes?[.size] as? NSNumber)?.uint64Value
+        if let targetAttributes = try? fileManager.attributesOfItem(atPath: target.path),
+           let targetSize = (targetAttributes[.size] as? NSNumber)?.uint64Value,
+           sourceSize == nil || targetSize == sourceSize {
+            return nil
+        }
+        // Earlier builds shipped an ext4 image named .img, which the runtime
+        // does not accept as ext4; remove it to reclaim two gigabytes before
+        // installing the .ext4 copy.
+        let legacy = documentsDirectory.appendingPathComponent("ubuntu-26.04.1-arm64-kernarium.img")
+        if filename != legacy.lastPathComponent,
+           fileManager.fileExists(atPath: legacy.path) {
+            try? fileManager.removeItem(at: legacy)
+            SystemLog.shared.append("UbuntuiOS: removed legacy image \(legacy.lastPathComponent)")
+        }
+        SystemLog.shared.append("UbuntuiOS: installing \(filename) into Documents (first launch)...")
+        if fileManager.fileExists(atPath: target.path) {
+            do {
+                try fileManager.removeItem(at: target)
+            } catch {
+                let message = "UbuntuiOS: cannot remove incomplete \(filename): \(error.localizedDescription)"
+                SystemLog.shared.append(message)
+                return message
+            }
+        }
+        let temporary = documentsDirectory.appendingPathComponent(filename + ".copying")
+        try? fileManager.removeItem(at: temporary)
+        do {
+            try fileManager.copyItem(at: source, to: temporary)
+            try fileManager.moveItem(at: temporary, to: target)
+            if let sourceSize {
+                let targetAttributes = try fileManager.attributesOfItem(atPath: target.path)
+                let targetSize = (targetAttributes[.size] as? NSNumber)?.uint64Value ?? 0
+                guard targetSize == sourceSize else {
+                    try? fileManager.removeItem(at: target)
+                    let message = "UbuntuiOS: installed \(filename) has the wrong size (\(targetSize) != \(sourceSize))"
+                    SystemLog.shared.append(message)
+                    return message
+                }
+            }
+            SystemLog.shared.append("UbuntuiOS: installed \(filename)")
+            return nil
+        } catch {
+            try? fileManager.removeItem(at: temporary)
+            let message = "UbuntuiOS: cannot install \(filename): \(error.localizedDescription)"
+            SystemLog.shared.append(message)
+            return message
+        }
     }
 
     /// The runtime names the image in a UBD kernel argument, which cannot

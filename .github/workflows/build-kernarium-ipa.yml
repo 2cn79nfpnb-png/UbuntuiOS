@@ -53,7 +53,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ubuntu-rootfs-img
-          path: .build/ubuntu-rootfs/*.img
+          path: .build/ubuntu-rootfs/*.ext4
 
   ipa:
     needs: [boot-base, ubuntu-rootfs]
@@ -68,6 +68,8 @@ jobs:
             .build/dependency-cache
             .build/kernel-cache
           key: deps-sources-${{ github.sha }}
+          restore-keys: |
+            deps-sources-
       - name: Place bundled Ubuntu image into app resources
         uses: actions/download-artifact@v4
         with:

@@ -44,6 +44,7 @@ final class SerialConsoleController: ObservableObject {
     /// itself would keep only the newest 1 MiB of it.
     private var pendingOutput = Data()
     private var isObserving = false
+    private var systemLogObserver: NSObjectProtocol?
     /// Whether the terminal has keyboard focus, and with it the key bar and
     /// any software keyboard. A tap on the terminal changes it as well as
     /// the application's keyboard button.
@@ -68,6 +69,18 @@ final class SerialConsoleController: ObservableObject {
     func startObserving() {
         guard !isObserving else { return }
         isObserving = true
+        systemLogObserver = NotificationCenter.default.addObserver(
+            forName: SystemLog.didAppend, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let text = note.userInfo?["text"] as? String else { return }
+            MainActor.assumeIsolated {
+                self?.receive(Data(text.utf8))
+            }
+        }
+        let history = SystemLog.shared.text
+        if !history.isEmpty {
+            receive(Data(history.utf8))
+        }
         // The loader delivers every chunk on the main queue, in the order the
         // guest wrote it; anything else is a broken contract, not a race.
         kernarium_runtime_loader_set_console_output_handler {
@@ -81,6 +94,10 @@ final class SerialConsoleController: ObservableObject {
     func stopObserving() {
         guard isObserving else { return }
         isObserving = false
+        if let systemLogObserver {
+            NotificationCenter.default.removeObserver(systemLogObserver)
+            self.systemLogObserver = nil
+        }
         kernarium_runtime_loader_set_console_output_handler(nil)
     }
 

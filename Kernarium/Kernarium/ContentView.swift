@@ -49,13 +49,12 @@ struct ContentView: View {
                     .allowsHitTesting(guestViewMode == .serialConsole)
                     .accessibilityHidden(guestViewMode != .serialConsole)
 
-                if launcher.phase == .idle, launcher.memoryRefusal == nil,
-                    launcher.startShortage == nil {
-                    BootSplashView()
-                        .padding()
-                }
-
-                if let refusal = launcher.memoryRefusal {
+                if let error = launcher.startupError {
+                    StartupErrorNotice(message: error) {
+                        launcher.retryStart()
+                    }
+                    .padding()
+                } else if let refusal = launcher.memoryRefusal {
                     MemoryRefusalNotice(
                         reason: refusal,
                         sizesOffered: EmulatorConfiguration
@@ -344,7 +343,7 @@ enum GuestViewMode {
     case framebuffer
     case serialConsole
 
-    static let defaultMode: Self = .framebuffer
+    static let defaultMode: Self = .serialConsole
 }
 
 /// How this launch's guest run ended, as the application reports it.
@@ -486,6 +485,29 @@ private struct StartShortageNotice: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("startShortageNotice")
+    }
+}
+
+/// Shown over the console when the guest could not be prepared to start.
+/// The reason is in the console as well; Retry tries again.
+private struct StartupErrorNotice: View {
+    let message: String
+    let retry: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            GuestNoticeCard(
+                systemName: "exclamationmark.triangle",
+                title: "Ubuntu could not start",
+                message: message,
+                messageStyle: .primary
+            )
+            Button("Retry", action: retry)
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("startupErrorRetryButton")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("startupErrorNotice")
     }
 }
 
@@ -905,6 +927,9 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// Nothing started: the guest starts once there is room and the person
     /// asks again.
     @Published private(set) var startShortage: StartSpace?
+    /// Set when a start was refused for a reason other than free space or
+    /// memory, so the console stays visible instead of an endless splash.
+    @Published private(set) var startupError: String?
     /// Set when the memory this launch states is a size the runtime refuses
     /// (`MemoryRefusal`): nothing started, and a relaunch is what starts it.
     @Published private(set) var memoryRefusal: String?
@@ -970,14 +995,28 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         geometry: GuestDisplayGeometry
     ) {
         guard phase == .idle, !waitingForJIT else { return }
-        guard let rootfsFilename = RootfsImage.selectedFilename(
+        if startupError != nil, refusedStart != nil { return }
+        let configuredName = RootfsImage.selectedFilename(
             configuredFilename: configuration.rootfsFilename
-        ) else {
-            print("Kernarium: invalid rootfs filename")
-            return
-        }
-        guard let selection = RootfsImage.selection(named: rootfsFilename) else {
-            print("Kernarium: Documents/\(rootfsFilename) is missing")
+        ) ?? RootfsImage.defaultFilename
+        let rootfsFilename: String
+        let selection: GuestSelection
+        if let resolved = RootfsImage.selection(named: configuredName) {
+            rootfsFilename = configuredName
+            selection = resolved
+        } else if let fallback = RootfsImage.selection(
+            named: RootfsImage.defaultFilename
+        ) {
+            rootfsFilename = RootfsImage.defaultFilename
+            selection = fallback
+            let note = "Kernarium: configured image \(configuredName) is missing; using bundled \(RootfsImage.defaultFilename)"
+            print(note)
+            SystemLog.shared.append(note)
+        } else {
+            failStart(
+                "Guest image is missing: Documents/\(configuredName). The bundled Ubuntu image could not be installed; free at least 10 GB and reinstall the app.",
+                view: view, geometry: geometry
+            )
             return
         }
         // The runtime refuses a size this host does not admit; the settings
@@ -992,7 +1031,9 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                     memoryMiB: configuration.guestMemoryMiB,
                     ceilingMiB: EmulatorConfiguration.guestMemoryCeilingMiB
                 )
-                print("Kernarium: cannot start the guest: \(reason)")
+                let line = "Kernarium: cannot start the guest: \(reason)"
+                print(line)
+                SystemLog.shared.append(line)
                 memoryRefusal = reason
             }
             return
@@ -1003,10 +1044,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
             // Every layout of the guest view asks to start while the run is
             // idle, so a refusal is said, and published, once.
             if startShortage == nil {
-                print(
-                    "Kernarium: not enough free space to start: " +
-                        "\(shortage.message(device: Self.deviceName))"
-                )
+                let line = "Kernarium: not enough free space to start: " +
+                    "\(shortage.message(device: Self.deviceName))"
+                print(line)
+                SystemLog.shared.append(line)
             }
             refusedStart = (view, geometry)
             if startShortage != shortage { startShortage = shortage }
@@ -1040,7 +1081,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         guard kernarium_runtime_loader_select(
             selection.flavor.rawValue
         ) == 0 else {
-            print("Kernarium: cannot load the runtime")
+            failStart("Could not load the emulator runtime.", view: view, geometry: geometry)
             return
         }
         // A guest that restarts itself is booted again inside the run; the
@@ -1062,10 +1103,16 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         let boot: PreparedBoot
         switch selection {
         case let .image(rootfs, _):
-            guard let prepared = prepareImageBoot(rootfs: rootfs) else { return }
+            guard let prepared = prepareImageBoot(rootfs: rootfs) else {
+                failStart("Could not prepare the guest disk overlayed on \(rootfs.lastPathComponent). See the console above for the host error.", view: view, geometry: geometry)
+                return
+            }
             boot = prepared
         case let .bundle(bundle):
-            guard let prepared = prepareBundleBoot(bundle: bundle) else { return }
+            guard let prepared = prepareBundleBoot(bundle: bundle) else {
+                failStart("Could not prepare the guest bundle \(bundle.name). See the console above for the host error.", view: view, geometry: geometry)
+                return
+            }
             boot = prepared
         }
         // The budget the runtime will give the host GPU is evaluated before
@@ -1087,6 +1134,9 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
             gpuBudgetWarning = GPUBudgetWarning(plan: plan)
         }
         runMemoryMiB = configuration.guestMemoryMiB
+        let bootLine = "Kernarium: booting \(rootfsFilename) on \(useJIT ? "JIT" : "gadget") engine (vCPU \(configuration.vCPUCount), RAM \(configuration.guestMemoryMiB) MiB)"
+        print(bootLine)
+        SystemLog.shared.append(bootLine)
         let stop = runBegan()
         let size = GuestInputCoordinateSpace.boundedDisplaySize(
             geometry.pixelSize
@@ -1133,6 +1183,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// stop that the thread keeps (`runThread`).
     func runBegan() -> RunStop {
         phase = .running
+        startupError = nil
         let stop = RunStop()
         runStop = stop
         space?().runStarted()
@@ -1164,7 +1215,9 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                     ofItemAtPath: rootfs.path
                 )
             } catch {
-                print("Kernarium: cannot seal the ext4 rootfs read-only")
+                let line = "Kernarium: cannot seal the ext4 rootfs read-only: \(error.localizedDescription)"
+                print(line)
+                SystemLog.shared.append(line)
                 return nil
             }
         }
@@ -1174,10 +1227,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
             )
             return PreparedBoot(rootfs: rootfs, overlay: overlay)
         } catch {
-            print(
-                "Kernarium: cannot create " +
-                "\(configuration.overlaySizeGiB) GiB overlay disk: \(error)"
-            )
+            let line = "Kernarium: cannot create " +
+                "\(configuration.overlaySizeGiB) GiB overlay disk: \(error.localizedDescription)"
+            print(line)
+            SystemLog.shared.append(line)
             return nil
         }
     }
@@ -1255,7 +1308,23 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// when there is room now.
     func retryStart() {
         guard let (view, geometry) = refusedStart else { return }
+        startupError = nil
+        refusedStart = nil
         start(view: view, geometry: geometry)
+    }
+
+    /// Records a refused start in the console and on screen, then asks again
+    /// only when the person taps Retry.
+    private func failStart(
+        _ message: String,
+        view: GuestMetalView,
+        geometry: GuestDisplayGeometry
+    ) {
+        let line = "Kernarium: " + message
+        print(line)
+        SystemLog.shared.append(line)
+        startupError = message
+        refusedStart = (view, geometry)
     }
 
     func dismissGPUBudgetWarning() {

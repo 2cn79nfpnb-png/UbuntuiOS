@@ -1,11 +1,11 @@
 #!/bin/bash
 # 从官方 Ubuntu 26.04 arm64 云镜像 rootfs 构建可被 Kernarium 引导的 ext4 镜像。
-# 产物: <output>/ubuntu-26.04.1-arm64-kernarium.img
+# 产物: <output>/ubuntu-26.04.1-arm64-kernarium.ext4
 set -euo pipefail
 
 REL=26.04
 CODENAME=resolute
-OUT_NAME="ubuntu-${REL}.1-arm64-kernarium.img"
+OUT_NAME="ubuntu-${REL}.1-arm64-kernarium.ext4"
 URL="https://cloud-images.ubuntu.com/releases/${CODENAME}/release/ubuntu-${REL}-server-cloudimg-arm64-root.tar.xz"
 
 WORK=""; OUT_DIR="."

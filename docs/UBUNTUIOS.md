@@ -82,7 +82,7 @@ Kernarium 运行时支持两种用户态执行引擎：gadget 解释器与 JIT�
 ### 本地校验镜像（无需启动）
 
 ```bash
-IMG=ubuntu-26.04.1-arm64-kernarium.img
+IMG=ubuntu-26.04.1-arm64-kernarium.ext4
 sudo debugfs -R "ls -l /usr/lib/aarch64-linux-gnu/dri" "$IMG"
 sudo debugfs -R "stat /usr/lib/aarch64-linux-gnu/libvulkan_virtio.so" "$IMG"
 sudo debugfs -R "cat /usr/share/vulkan/icd.d/virtio_icd.json" "$IMG"
@@ -115,7 +115,7 @@ cat /etc/systemd/system/ModemManager.service   # -> /dev/null（已屏蔽）
 | 只看到 `llvmpipe` / `swrast` | 未走 virtio-gpu：确认 `/dev/dri/renderD128` 存在、`ubuntu` 在 `render` 组、udev 规则生效 |
 | JIT 一直是 `off` | 未安装 StikDebug、未从 StikDebug 启动、或 Release 下设置了 `UBUNTUIOS_JIT_DEBUGGER=0` |
 | JIT `needsReopen` | 修改了 guest RAM / vCPU 数，从 StikDebug 重新打开 App |
-| 登录失败 | 确认小写 `ubuntu` / `123456`；旧版残留的 Documents 旧镜像不会被覆盖，需重装或删除旧 `.img` |
+| 登录失败 | 确认小写 `ubuntu` / `123456`；新版会自动删除 Documents 里旧版残留的 `.img` 并安装 `.ext4` |
 | 改动重启后丢失 | 内置镜像按只读 + 每次重建的临时 overlay 启动，属 Kernarium 现有行为；持久化请使用自定义镜像放入 Documents 并在设置中选择 |
 
 ## 5. 构建产物
@@ -123,7 +123,7 @@ cat /etc/systemd/system/ModemManager.service   # -> /dev/null（已屏蔽）
 | Artifact | 内容 |
 |---|---|
 | `boot-base-aarch64` | `uml-boot-base-aarch64.cpio.gz` |
-| `ubuntu-rootfs-img` | `ubuntu-26.04.1-arm64-kernarium.img`（本次构建：2.1 GB，sha256 `1a23765c3705b08ec7fd9b07a5d16be6a6dd480563e81a67d13b8d06365c8c5e`） |
+| `ubuntu-rootfs-img` | `ubuntu-26.04.1-arm64-kernarium.ext4`（本次构建：2.1 GB，sha256 `1a23765c3705b08ec7fd9b07a5d16be6a6dd480563e81a67d13b8d06365c8c5e`） |
 | `Kernarium-unsigned-ipa` | `Kernarium-unsigned.ipa`（约 480 MB）+ `sha256.txt`（本次构建：`3b2d9183bf15a9f074cee488604b1c4e80d3ecea2c1c5cc6d211f58d51c745bd`） |
 
-`ipa` job 通过 `fileSystemSynchronizedGroups` 自动收录新增的 `JitAcceleration.swift` 与内置 `.img`，无需手改 `project.pbxproj`。
+`ipa` job 通过 `fileSystemSynchronizedGroups` 自动收录新增的 `JitAcceleration.swift` 与内置 `.ext4`，无需手改 `project.pbxproj`。
