@@ -161,7 +161,7 @@ final class JitAcceleration: ObservableObject {
                 )
                 return false
             }
-            let first = await group.next() ?? false
+            let first = (await group.next()) ?? false
             group.cancelAll()
             return first
         }
