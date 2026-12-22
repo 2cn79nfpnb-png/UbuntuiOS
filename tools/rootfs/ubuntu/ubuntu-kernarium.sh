@@ -8,6 +8,18 @@ ROOT="${1:?用法: ubuntu-kernarium.sh <rootfs 目录>}"
 . "$ROOT/etc/os-release"
 [ "${ID:-}" = ubuntu ] || { echo "需要 Ubuntu rootfs" >&2; exit 1; }
 
+# 往 rootfs 的某个附加组里追加成员，保留原有成员（不覆盖 systemd/系统自带账号）
+add_group_member() {
+  local group="$1" member="$2" current updated
+  grep -q "^${group}:" "$ROOT/etc/group" || return 0
+  current=$(awk -F: -v g="$group" '$1==g{print $4}' "$ROOT/etc/group")
+  case ",$current," in
+    *",$member,"*) return 0 ;;
+  esac
+  updated="${current:+$current,}$member"
+  sed -i "s|^${group}:\([^:]*\):\([0-9]*\):.*|${group}:\1:\2:${updated}|" "$ROOT/etc/group"
+}
+
 echo "== 主机名 / 时区"
 printf 'ubuntu-ios\n' > "$ROOT/etc/hostname"
 printf '127.0.0.1 localhost\n127.0.1.1 ubuntu-ios\n' > "$ROOT/etc/hosts"
@@ -32,7 +44,21 @@ if [ -z "$U" ]; then
 fi
 sed -i "s|^${U}:[^:]*:|${U}:${USER_PW}:|" "$ROOT/etc/shadow"
 for g in sudo adm video render input audio plugdev; do
-  grep -q "^${g}:" "$ROOT/etc/group" && sed -i "s|^${g}:\([^:]*\):\([0-9]*\):.*|${g}:\1:\2:${U}|" "$ROOT/etc/group"
+  add_group_member "$g" "$U"
+done
+
+echo "== greetd / Phrog 系统账号"
+if ! grep -q '^_greetd:' "$ROOT/etc/group"; then
+  groupadd -R "$ROOT" --system _greetd
+fi
+if ! grep -q '^_greetd:' "$ROOT/etc/passwd"; then
+  useradd -R "$ROOT" --system --gid _greetd --home-dir /var/lib/greetd \
+    --no-create-home --shell /usr/sbin/nologin _greetd
+fi
+mkdir -p "$ROOT/var/lib/greetd"
+chown "$(awk -F: '$1=="_greetd"{print $3":"$4}' "$ROOT/etc/passwd")" "$ROOT/var/lib/greetd"
+for g in video render input audio plugdev; do
+  add_group_member "$g" _greetd
 done
 
 echo "== 关闭 cloud-init"
@@ -122,6 +148,86 @@ SUBSYSTEM=="drm", KERNEL=="renderD*", GROUP="render", MODE="0666"
 SUBSYSTEM=="drm", KERNEL=="card*", GROUP="video", MODE="0660"
 UDEV
 
+echo "== Phosh 手机桌面：Phrog + greetd 自动启动"
+# 仓库 tools/rootfs/desktop/setup/phrog 的既有约定：清空 phoc.ini，
+# 让 Phoc 使用 Virtio-GPU EDID 给出的原生分辨率与密度，而不是固定的 720x1440 模式。
+mkdir -p "$ROOT/etc/phosh" "$ROOT/etc/phrog"
+: > "$ROOT/etc/phosh/phoc.ini"
+: > "$ROOT/etc/phrog/phoc.ini"
+chmod 644 "$ROOT/etc/phosh/phoc.ini" "$ROOT/etc/phrog/phoc.ini"
+
+# phosh-osk-stevia 的 postinst 本来用 update-alternatives 创建这两个链接；
+# 这里只做 dpkg-deb -x，必须手工补上，否则 gnome-session 找不到 sm.puri.OSK0。
+if [ -f "$ROOT/usr/share/phosh-osk-stevia/mobi.phosh.Stevia.desktop" ]; then
+  mkdir -p "$ROOT/usr/share/applications" "$ROOT/usr/lib/systemd/user"
+  ln -sf /usr/share/phosh-osk-stevia/mobi.phosh.Stevia.desktop \
+    "$ROOT/usr/share/applications/sm.puri.OSK0.desktop"
+  ln -sf /usr/share/phosh-osk-stevia/mobi.phosh.Stevia.service \
+    "$ROOT/usr/lib/systemd/user/mobi.phosh.OSK.service"
+fi
+
+# graphical.target 通过 display-manager.service 拉起 greetd -> Phrog -> Phosh。
+# 不启用 Ubuntu 的 phosh.service 开发服务，避免和 greetd 抢 VT7。
+mkdir -p "$ROOT/etc/systemd/system/graphical.target.wants"
+ln -sf /usr/lib/systemd/system/greetd.service "$ROOT/etc/systemd/system/display-manager.service"
+rm -f "$ROOT/etc/systemd/system/graphical.target.wants/phosh.service"
+
+# 默认壁纸（不额外塞 39MB 的 gnome-backgrounds 包）
+mkdir -p "$ROOT/usr/share/backgrounds"
+cat > "$ROOT/usr/share/backgrounds/ubuntui-os.svg" <<'SVG'
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="3120" viewBox="0 0 720 1560" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f07b2f"/>
+      <stop offset="0.45" stop-color="#e95420"/>
+      <stop offset="1" stop-color="#5e2750"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.18" cy="0.12" r="0.8">
+      <stop offset="0" stop-color="#ffd2a8" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffd2a8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="720" height="1560" fill="url(#bg)"/>
+  <rect width="720" height="1560" fill="url(#glow)"/>
+  <circle cx="610" cy="190" r="210" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="2"/>
+  <circle cx="610" cy="190" r="150" fill="none" stroke="#ffffff" stroke-opacity="0.13" stroke-width="2"/>
+  <circle cx="70" cy="1340" r="250" fill="#2c001e" fill-opacity="0.26"/>
+  <circle cx="700" cy="1180" r="110" fill="#ffb37a" fill-opacity="0.18"/>
+  <g fill="#ffffff" font-family="DejaVu Sans, sans-serif">
+    <circle cx="360" cy="650" r="54" fill="#e95420" stroke="#ffffff" stroke-opacity="0.9" stroke-width="10"/>
+    <circle cx="360" cy="650" r="76" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="6"/>
+    <text x="360" y="790" text-anchor="middle" font-size="62" font-weight="bold" letter-spacing="1">UbuntuiOS</text>
+    <text x="360" y="838" text-anchor="middle" font-size="23" fill-opacity="0.86">Ubuntu 26.04.1 LTS · Phosh · arm64</text>
+  </g>
+</svg>
+SVG
+chmod 644 "$ROOT/usr/share/backgrounds/ubuntui-os.svg"
+OVERRIDE="$ROOT/usr/share/glib-2.0/schemas/00_mobi.Phosh.gschema.override"
+if [ -f "$OVERRIDE" ]; then
+  sed -i 's#file:///usr/share/backgrounds/gnome/blobs-d.svg#file:///usr/share/backgrounds/ubuntui-os.svg#g; s#file:///usr/share/backgrounds/gnome/blobs-l.svg#file:///usr/share/backgrounds/ubuntui-os.svg#g; s/^idle-delay=60$/idle-delay=0/' "$OVERRIDE"
+  # 这是专用的 Phosh 手机系统，把 [schema:Phosh] 的桌面专属默认值改成全局默认，
+  # 这样不依赖 XDG_CURRENT_DESKTOP，也让旧版 x86 主机上的 glib-compile-schemas 能正确应用。
+  sed -i 's/^\(\[[^]]*\):Phosh\]$/\1]/' "$OVERRIDE"
+fi
+
+# phosh-mobile-tweaks 的 GSettings 覆盖按 [schema:Phosh] 区分桌面；
+# GSettings 只有在 XDG_CURRENT_DESKTOP 包含 Phosh 时才会启用这些移动端默认值。
+# phosh-session 自己不导出它，而 greetd/PAM 会读取 /etc/environment，写在这里最稳。
+if [ -f "$ROOT/etc/environment" ]; then
+  grep -q '^XDG_CURRENT_DESKTOP=' "$ROOT/etc/environment" || \
+    printf 'XDG_CURRENT_DESKTOP=Phosh:GNOME\n' >> "$ROOT/etc/environment"
+else
+  printf 'XDG_CURRENT_DESKTOP=Phosh:GNOME\n' > "$ROOT/etc/environment"
+fi
+chmod 644 "$ROOT/etc/environment"
+
+# 显式声明 Kernarium 的触摸屏/键盘，保证 libinput 能识别（以及无 ACL 时的组权限兜底）
+cat > "$ROOT/etc/udev/rules.d/59-kernarium-input.rules" <<'RULES'
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Kernarium Touchscreen", ENV{ID_INPUT}="1", ENV{ID_INPUT_TOUCHSCREEN}="1", GROUP="input", MODE="0660"
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Kernarium Keyboard", ENV{ID_INPUT}="1", ENV{ID_INPUT_KEYBOARD}="1", GROUP="input", MODE="0660"
+RULES
+chmod 644 "$ROOT/etc/udev/rules.d/59-kernarium-input.rules"
+
 echo "== 清理镜像身份与临时状态"
 : > "$ROOT/etc/machine-id"
 rm -f "$ROOT/var/lib/dbus/machine-id"
@@ -153,6 +259,7 @@ chmod 755 "$ROOT/etc/update-motd.d/00-ubuntui"
 
 cat > "$ROOT/etc/motd.in" <<'MOTD'
 \033[1;38;2;233;84;32m  ●\033[0m 用户 \033[1mubuntu\033[0m (sudo)   密码 \033[1m123456\033[0m   root 密码 \033[1m123456\033[0m
+\033[1;38;2;233;84;32m  ●\033[0m 图形桌面  Phosh 已自动启动  \033[2m(点右侧显示器图标切到 framebuffer 查看；锁屏/Phrog 登录密码 123456)\033[0m
 \033[1;38;2;233;84;32m  ●\033[0m 查看设备  \033[1mvulkaninfo --summary\033[0m | \033[1meglinfo\033[0m | \033[1mes2_info\033[0m | dmesg | grep -i virtio_gpu
 \033[1;38;2;233;84;32m  ●\033[0m 屏幕 3D   \033[1msudo glmark2-es2-drm\033[0m | \033[1msudo glmark2-drm\033[0m  \033[2m(tty1 · Ctrl+C 退出)\033[0m
 MOTD
