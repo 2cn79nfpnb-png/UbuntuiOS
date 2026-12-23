@@ -62,9 +62,20 @@ for g in video render input audio plugdev; do
 done
 
 echo "== 关闭 cloud-init"
+# 云镜像的 cloud.cfg 会给默认用户 ubuntu 设置 lock_passwd: True；即使 datasource=None，
+# cloud-init 的 config 阶段仍会跑 users-groups 模块把已设好的 ubuntu 密码锁掉（passwd -l），
+# 表现为串口和 Phrog 锁屏输入 123456 都提示密码错误。彻底屏蔽 cloud-init。
 mkdir -p "$ROOT/etc/cloud/cloud.cfg.d"
-printf 'datasource_list: [ None ]\n' > "$ROOT/etc/cloud/cloud.cfg.d/99-kernarium.cfg"
+printf 'datasource_list: [ None ]\nsystem_info:\n  default_user:\n    lock_passwd: false\n' > "$ROOT/etc/cloud/cloud.cfg.d/99-kernarium.cfg"
 printf 'verbose: false\n' > "$ROOT/etc/cloud/cloud.cfg.d/99-kernarium-log.cfg"
+if [ -f "$ROOT/etc/cloud/cloud.cfg" ]; then
+  sed -i 's/^\([[:space:]]*lock_passwd:[[:space:]]*\)[Tt]rue[[:space:]]*$/\1False/' "$ROOT/etc/cloud/cloud.cfg"
+fi
+for unit in cloud-init.target cloud-init-main.service cloud-init-local.service \
+  cloud-init-network.service cloud-config.service cloud-config.target \
+  cloud-final.service cloud-init-hotplugd.service cloud-init-hotplugd.socket; do
+  ln -sf /dev/null "$ROOT/etc/systemd/system/$unit"
+done
 
 echo "== 屏蔽 snapd（UML 里没有 squashfs 挂载路径，留着只会拖慢启动）"
 for unit in snapd.service snapd.socket snapd.seeded.service snapd.apparmor.service snap.lxd.activate.service; do
