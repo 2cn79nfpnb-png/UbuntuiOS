@@ -52,7 +52,9 @@ apt-get "${APT_OPTS[@]}" -y --download-only --no-install-recommends install \
   phosh phoc phosh-common phosh-osk-stevia phosh-mobile-settings phosh-mobile-tweaks \
   phrog greetd gnome-session-bin gnome-session-common gnome-settings-daemon \
   feedbackd kbd libcap2-bin dconf-gsettings-backend gsettings-desktop-schemas \
-  xdg-desktop-portal xdg-desktop-portal-phosh xdg-desktop-portal-gtk xdg-desktop-portal-wlr
+  xdg-desktop-portal xdg-desktop-portal-phosh xdg-desktop-portal-gtk xdg-desktop-portal-wlr \
+  lxqt-core openbox xfce4 lightdm lightdm-gtk-greeter \
+  xserver-xorg xinit xauth dbus-x11
 DEBS="$WORK/rootfs/var/cache/apt/archives"
 for deb in "$DEBS"/*.deb; do
   case "$(basename "$deb")" in
@@ -110,7 +112,7 @@ fi
 
 echo "== 生成 ext4 镜像"
 IMG="$WORK/img"
-truncate -s 5G "$IMG"
+truncate -s 7G "$IMG"
 mkfs.ext4 -q -F -L ubuntu2604 -m 0 -d "$WORK/rootfs" "$IMG"
 resize2fs -M "$IMG" >/dev/null
 e2fsck -fn "$IMG" >/dev/null

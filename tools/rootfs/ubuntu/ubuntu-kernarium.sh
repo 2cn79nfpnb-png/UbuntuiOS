@@ -177,10 +177,9 @@ if [ -f "$ROOT/usr/share/phosh-osk-stevia/mobi.phosh.Stevia.desktop" ]; then
     "$ROOT/usr/lib/systemd/user/mobi.phosh.OSK.service"
 fi
 
-# graphical.target 通过 display-manager.service 拉起 greetd -> Phrog -> Phosh。
-# 不启用 Ubuntu 的 phosh.service 开发服务，避免和 greetd 抢 VT7。
+# graphical.target 通过 display-manager.service 拉起 LightDM，锁屏可二选一进入 LXQt / XFCE。
 mkdir -p "$ROOT/etc/systemd/system/graphical.target.wants"
-ln -sf /usr/lib/systemd/system/greetd.service "$ROOT/etc/systemd/system/display-manager.service"
+ln -sf /usr/lib/systemd/system/lightdm.service "$ROOT/etc/systemd/system/display-manager.service"
 rm -f "$ROOT/etc/systemd/system/graphical.target.wants/phosh.service"
 
 # 默认壁纸（不额外塞 39MB 的 gnome-backgrounds 包）
@@ -221,16 +220,11 @@ if [ -f "$OVERRIDE" ]; then
   sed -i 's/^\(\[[^]]*\):Phosh\]$/\1]/' "$OVERRIDE"
 fi
 
-# phosh-mobile-tweaks 的 GSettings 覆盖按 [schema:Phosh] 区分桌面；
-# GSettings 只有在 XDG_CURRENT_DESKTOP 包含 Phosh 时才会启用这些移动端默认值。
-# phosh-session 自己不导出它，而 greetd/PAM 会读取 /etc/environment，写在这里最稳。
+# 双桌面由 LightDM 会话选择，不在 /etc/environment 里写死 XDG_CURRENT_DESKTOP=Phosh。
 if [ -f "$ROOT/etc/environment" ]; then
-  grep -q '^XDG_CURRENT_DESKTOP=' "$ROOT/etc/environment" || \
-    printf 'XDG_CURRENT_DESKTOP=Phosh:GNOME\n' >> "$ROOT/etc/environment"
-else
-  printf 'XDG_CURRENT_DESKTOP=Phosh:GNOME\n' > "$ROOT/etc/environment"
+  sed -i '/^XDG_CURRENT_DESKTOP=/d' "$ROOT/etc/environment"
+  chmod 644 "$ROOT/etc/environment"
 fi
-chmod 644 "$ROOT/etc/environment"
 
 # 显式声明 Kernarium 的触摸屏/键盘，保证 libinput 能识别（以及无 ACL 时的组权限兜底）
 cat > "$ROOT/etc/udev/rules.d/59-kernarium-input.rules" <<'RULES'
@@ -238,6 +232,73 @@ ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Kernar
 ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Kernarium Keyboard", ENV{ID_INPUT}="1", ENV{ID_INPUT_KEYBOARD}="1", GROUP="input", MODE="0660"
 RULES
 chmod 644 "$ROOT/etc/udev/rules.d/59-kernarium-input.rules"
+
+echo "== LXQt / XFCE 双桌面 + LightDM 登录选择"
+# LightDM 包只解包、不跑 postinst，手工创建 lightdm 系统账号和目录。
+if ! grep -q '^lightdm:' "$ROOT/etc/group"; then
+  groupadd -R "$ROOT" --system lightdm
+fi
+if ! grep -q '^lightdm:' "$ROOT/etc/passwd"; then
+  useradd -R "$ROOT" --system --gid lightdm --home-dir /var/lib/lightdm \
+    --no-create-home --shell /bin/false lightdm
+fi
+mkdir -p "$ROOT/var/lib/lightdm" "$ROOT/var/log/lightdm"
+LIGHTDM_UID_GID=$(awk -F: '$1=="lightdm"{print $3":"$4}' "$ROOT/etc/passwd")
+chown "$LIGHTDM_UID_GID" "$ROOT/var/lib/lightdm" "$ROOT/var/log/lightdm"
+chmod 750 "$ROOT/var/lib/lightdm"
+for g in video render input audio plugdev; do
+  add_group_member "$g" lightdm
+done
+
+# lightdm-gtk-greeter 的 postinst 会用 update-alternatives 建这个链接。
+if [ -f "$ROOT/usr/share/xgreeters/lightdm-gtk-greeter.desktop" ]; then
+  ln -sf lightdm-gtk-greeter.desktop "$ROOT/usr/share/xgreeters/lightdm-greeter.desktop"
+fi
+
+# LightDM 只在 xsessions 里列出 LXQt / XFCE，不再显示 Phosh 入口。
+rm -f "$ROOT/usr/share/wayland-sessions/phosh.desktop"
+
+mkdir -p "$ROOT/etc/lightdm/lightdm.conf.d" "$ROOT/etc/lightdm/lightdm-gtk-greeter.conf.d" \
+  "$ROOT/etc/X11/xorg.conf.d" "$ROOT/etc/X11/Xsession.d"
+cat > "$ROOT/etc/lightdm/lightdm.conf.d/50-ubuntui.conf" <<'LDM'
+[Seat:*]
+greeter-session=lightdm-gtk-greeter
+user-session=lxqt
+greeter-hide-users=false
+greeter-show-manual-login=true
+allow-guest=false
+LDM
+cat > "$ROOT/etc/lightdm/lightdm-gtk-greeter.conf.d/50-ubuntui.conf" <<'GREETER'
+[greeter]
+theme-name=Adwaita
+icon-theme-name=Adwaita
+font-name=DejaVu Sans 20
+xft-antialias=true
+xft-dpi=144
+xft-hintstyle=slight
+xft-rgba=rgb
+background=#2c001e
+indicators=~host;~spacer;~session;~clock;~power;
+clock-format=%d %b, %H:%M
+GREETER
+
+# 去掉 Xorg 的自动休眠/熄屏时间；Virtio-GPU 走内核 modesetting 驱动。
+cat > "$ROOT/etc/X11/xorg.conf.d/10-ubuntui.conf" <<'XORG'
+Section "ServerFlags"
+    Option "BlankTime" "0"
+    Option "StandbyTime" "0"
+    Option "SuspendTime" "0"
+    Option "OffTime" "0"
+EndSection
+XORG
+
+# iPhone 原生物理分辨率很高，给 LXQt/Qt 和 XFCE/GTK 统一做 2x 缩放。
+cat > "$ROOT/etc/X11/Xsession.d/99ubuntui-scale" <<'SCALE'
+export GDK_SCALE=2
+export QT_SCALE_FACTOR=2
+export QT_AUTO_SCREEN_SCALE_FACTOR=0
+SCALE
+chmod 644 "$ROOT/etc/X11/Xsession.d/99ubuntui-scale"
 
 echo "== 清理镜像身份与临时状态"
 : > "$ROOT/etc/machine-id"
@@ -270,7 +331,7 @@ chmod 755 "$ROOT/etc/update-motd.d/00-ubuntui"
 
 cat > "$ROOT/etc/motd.in" <<'MOTD'
 \033[1;38;2;233;84;32m  ●\033[0m 用户 \033[1mubuntu\033[0m (sudo)   密码 \033[1m123456\033[0m   root 密码 \033[1m123456\033[0m
-\033[1;38;2;233;84;32m  ●\033[0m 图形桌面  Phosh 已自动启动  \033[2m(点右侧显示器图标切到 framebuffer 查看；锁屏/Phrog 登录密码 123456)\033[0m
+\033[1;38;2;233;84;32m  ●\033[0m 图形桌面  LightDM 已启动，登录时右上角会话菜单可选 LXQt / XFCE  \033[2m(登录 ubuntu / 密码 123456；点右侧显示器图标切到 framebuffer)\033[0m
 \033[1;38;2;233;84;32m  ●\033[0m 查看设备  \033[1mvulkaninfo --summary\033[0m | \033[1meglinfo\033[0m | \033[1mes2_info\033[0m | dmesg | grep -i virtio_gpu
 \033[1;38;2;233;84;32m  ●\033[0m 屏幕 3D   \033[1msudo glmark2-es2-drm\033[0m | \033[1msudo glmark2-drm\033[0m  \033[2m(tty1 · Ctrl+C 退出)\033[0m
 MOTD
