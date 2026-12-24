@@ -34,7 +34,7 @@ tar -xpf "$ROOTFS_TAR" -C "$WORK/rootfs" \
 # 容器里无法还原设备节点；UML 首启由 devtmpfs 重建，保留空目录即可
 
 
-echo "== 安装 guest 3D 驱动（Mesa virtio-gpu / virgl / Venus）与 Phosh 手机桌面"
+echo "== 安装 guest 3D 驱动（Mesa virtio-gpu / virgl / Venus）、Phosh 与 LXQt/XFCE 双桌面、中英双语环境"
 APT_OPTS=(
   -o "Dir=$WORK/rootfs"
   -o APT::Architecture=arm64
@@ -54,7 +54,14 @@ apt-get "${APT_OPTS[@]}" -y --download-only --no-install-recommends install \
   feedbackd kbd libcap2-bin dconf-gsettings-backend gsettings-desktop-schemas \
   xdg-desktop-portal xdg-desktop-portal-phosh xdg-desktop-portal-gtk xdg-desktop-portal-wlr \
   lxqt-core openbox xfce4 lightdm lightdm-gtk-greeter \
-  xserver-xorg xinit xauth dbus-x11
+  xserver-xorg xinit xauth dbus-x11 \
+  locales language-selector-common fonts-noto-cjk fonts-noto-color-emoji \
+  fcitx5 fcitx5-chinese-addons fcitx5-frontend-gtk3 fcitx5-frontend-gtk4 \
+  fcitx5-frontend-qt6 fcitx5-config-qt im-config \
+  liblxqt-l10n lxqt-about-l10n lxqt-admin-l10n lxqt-archiver-l10n \
+  lxqt-config-l10n lxqt-globalkeys-l10n lxqt-notificationd-l10n \
+  lxqt-openssh-askpass-l10n lxqt-panel-l10n lxqt-policykit-l10n \
+  lxqt-powermanagement-l10n lxqt-runner-l10n lxqt-session-l10n lxqt-sudo-l10n
 DEBS="$WORK/rootfs/var/cache/apt/archives"
 for deb in "$DEBS"/*.deb; do
   case "$(basename "$deb")" in
@@ -79,6 +86,10 @@ bash "$(dirname "$0")/ubuntu-kernarium.sh" "$WORK/rootfs"
 echo "== 刷新 guest 桌面缓存（GSettings / GIO / gdk-pixbuf / GTK 输入法 / 图标）"
 if [ "$(uname -m)" = "aarch64" ] && [ "$(id -u)" = "0" ]; then
   chroot "$WORK/rootfs" /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas
+  if [ -x "$WORK/rootfs/usr/sbin/locale-gen" ]; then
+    echo "== 生成中英文 locale（en_US.UTF-8 / zh_CN.UTF-8）"
+    chroot "$WORK/rootfs" /usr/sbin/locale-gen
+  fi
   if [ -d "$WORK/rootfs/usr/lib/aarch64-linux-gnu/gio/modules" ]; then
     chroot "$WORK/rootfs" /usr/lib/aarch64-linux-gnu/glib-2.0/gio-querymodules /usr/lib/aarch64-linux-gnu/gio/modules
   fi

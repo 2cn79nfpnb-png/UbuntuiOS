@@ -207,7 +207,7 @@ cat > "$ROOT/usr/share/backgrounds/ubuntui-os.svg" <<'SVG'
     <circle cx="360" cy="650" r="54" fill="#e95420" stroke="#ffffff" stroke-opacity="0.9" stroke-width="10"/>
     <circle cx="360" cy="650" r="76" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="6"/>
     <text x="360" y="790" text-anchor="middle" font-size="62" font-weight="bold" letter-spacing="1">UbuntuiOS</text>
-    <text x="360" y="838" text-anchor="middle" font-size="23" fill-opacity="0.86">Ubuntu 26.04.1 LTS · Phosh · arm64</text>
+    <text x="360" y="838" text-anchor="middle" font-size="23" fill-opacity="0.86">Ubuntu 26.04.1 LTS · LXQt / XFCE · arm64</text>
   </g>
 </svg>
 SVG
@@ -220,9 +220,16 @@ if [ -f "$OVERRIDE" ]; then
   sed -i 's/^\(\[[^]]*\):Phosh\]$/\1]/' "$OVERRIDE"
 fi
 
-# 双桌面由 LightDM 会话选择，不在 /etc/environment 里写死 XDG_CURRENT_DESKTOP=Phosh。
+# 双桌面由 LightDM 会话选择，不在 /etc/environment 里写死 XDG_CURRENT_DESKTOP=Phosh；
+# 同时给所有 X11 会话注入 fcitx5 输入法环境变量（语言本身由 /etc/default/locale / LightDM 控制）。
 if [ -f "$ROOT/etc/environment" ]; then
-  sed -i '/^XDG_CURRENT_DESKTOP=/d' "$ROOT/etc/environment"
+  sed -i '/^XDG_CURRENT_DESKTOP=/d; /^\(LANG\|LANGUAGE\|LC_ALL\|XMODIFIERS\|GTK_IM_MODULE\|QT_IM_MODULE\|SDL_IM_MODULE\)=/d' "$ROOT/etc/environment"
+  cat >> "$ROOT/etc/environment" <<'ENVIRON'
+XMODIFIERS=@im=fcitx
+GTK_IM_MODULE=fcitx
+QT_IM_MODULE=fcitx
+SDL_IM_MODULE=fcitx
+ENVIRON
   chmod 644 "$ROOT/etc/environment"
 fi
 
@@ -272,13 +279,13 @@ cat > "$ROOT/etc/lightdm/lightdm-gtk-greeter.conf.d/50-ubuntui.conf" <<'GREETER'
 [greeter]
 theme-name=Adwaita
 icon-theme-name=Adwaita
-font-name=DejaVu Sans 20
+font-name=Noto Sans CJK SC 18
 xft-antialias=true
 xft-dpi=144
 xft-hintstyle=slight
 xft-rgba=rgb
 background=#2c001e
-indicators=~host;~spacer;~session;~clock;~power;
+indicators=~host;~spacer;~language;~session;~clock;~power;
 clock-format=%d %b, %H:%M
 GREETER
 
@@ -297,8 +304,97 @@ cat > "$ROOT/etc/X11/Xsession.d/99ubuntui-scale" <<'SCALE'
 export GDK_SCALE=2
 export QT_SCALE_FACTOR=2
 export QT_AUTO_SCREEN_SCALE_FACTOR=0
+export XMODIFIERS=@im=fcitx
+export GTK_IM_MODULE=fcitx
+export QT_IM_MODULE=fcitx
+export SDL_IM_MODULE=fcitx
 SCALE
 chmod 644 "$ROOT/etc/X11/Xsession.d/99ubuntui-scale"
+
+echo "== 中英双语支持：locale / 字体 / fcitx5 拼音输入法 / 语言切换"
+# 生成 en_US.UTF-8 与 zh_CN.UTF-8（真正的 localedef 由 build-ubuntu-img.sh 在 arm64 chroot 里执行）
+if [ -f "$ROOT/etc/locale.gen" ]; then
+  sed -i -E 's/^#[[:space:]]*(en_US\.UTF-8[[:space:]]+UTF-8)/\1/; s/^#[[:space:]]*(zh_CN\.UTF-8[[:space:]]+UTF-8)/\1/' "$ROOT/etc/locale.gen"
+else
+  printf 'en_US.UTF-8 UTF-8\nzh_CN.UTF-8 UTF-8\n' > "$ROOT/etc/locale.gen"
+fi
+
+# 默认中文界面，英文作为第二语言回退；LightDM 右上角语言菜单可切 English。
+cat > "$ROOT/etc/default/locale" <<'LOCALE'
+LANG=zh_CN.UTF-8
+LANGUAGE=zh_CN:en_US
+LOCALE
+chmod 644 "$ROOT/etc/default/locale"
+
+# 中文字体优先级：简体中文优先 Noto Sans CJK SC，保留 DejaVu 作为西文字体。
+mkdir -p "$ROOT/etc/fonts"
+cat > "$ROOT/etc/fonts/local.conf" <<'FONTCONF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<fontconfig>
+  <match target="pattern">
+    <test name="lang" compare="contains"><string>zh</string></test>
+    <edit name="family" mode="prepend_first" binding="strong"><string>Noto Sans CJK SC</string></edit>
+  </match>
+  <alias><family>sans-serif</family><prefer><family>DejaVu Sans</family><family>Noto Sans CJK SC</family><family>Noto Color Emoji</family></prefer></alias>
+  <alias><family>serif</family><prefer><family>DejaVu Serif</family><family>Noto Serif CJK SC</family></prefer></alias>
+  <alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family><family>Noto Sans Mono CJK SC</family></prefer></alias>
+</fontconfig>
+FONTCONF
+chmod 644 "$ROOT/etc/fonts/local.conf"
+
+# fcitx5：处于非激活状态时按英文键盘输入；Ctrl+Space 激活拼音（简体中文），再按一次回到英文。
+mkdir -p "$ROOT/etc/xdg/fcitx5" "$ROOT/etc/xdg/autostart"
+cat > "$ROOT/etc/xdg/fcitx5/profile" <<'FCITX'
+[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=pinyin
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=pinyin
+Layout=
+
+[GroupOrder]
+0=Default
+FCITX
+chmod 644 "$ROOT/etc/xdg/fcitx5/profile"
+cat > "$ROOT/etc/xdg/autostart/ubuntui-fcitx5.desktop" <<'AUTOSTART'
+[Desktop Entry]
+Type=Application
+Name=Fcitx 5
+Name[zh_CN]=Fcitx 5 输入法
+Comment=Start Fcitx 5 input method (Ctrl+Space switches English / Chinese pinyin)
+Exec=fcitx5 -d
+OnlyShowIn=LXQt;XFCE;
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+AUTOSTART
+chmod 644 "$ROOT/etc/xdg/autostart/ubuntui-fcitx5.desktop"
+
+# 命令行一键切换系统界面语言（注销重新登录后生效）。
+cat > "$ROOT/usr/local/bin/ubuntui-language" <<'LANGSWITCH'
+#!/bin/sh
+# 用法: sudo ubuntui-language zh | en
+set -eu
+case "${1:-}" in
+  zh) LOCALE=zh_CN.UTF-8; LANG_LIST=zh_CN:en_US ;;
+  en) LOCALE=en_US.UTF-8; LANG_LIST=en_US:zh_CN ;;
+  *) echo "用法: sudo ubuntui-language zh|en"; exit 1 ;;
+esac
+[ "$(id -u)" = 0 ] || { echo "请用 sudo 运行: sudo ubuntui-language $1"; exit 1; }
+printf 'LANG=%s\nLANGUAGE=%s\n' "$LOCALE" "$LANG_LIST" > /etc/default/locale
+U="${SUDO_USER:-$(awk -F: '$3==1000{print $1;exit}' /etc/passwd)}"
+if [ -n "${U:-}" ] && [ -f "/var/lib/AccountsService/users/$U" ]; then
+  sed -i '/^Language=/d' "/var/lib/AccountsService/users/$U"
+fi
+echo "系统界面语言已切换为 $LOCALE；注销并重新登录后生效。"
+LANGSWITCH
+chmod 755 "$ROOT/usr/local/bin/ubuntui-language"
 
 echo "== 清理镜像身份与临时状态"
 : > "$ROOT/etc/machine-id"
@@ -331,7 +427,9 @@ chmod 755 "$ROOT/etc/update-motd.d/00-ubuntui"
 
 cat > "$ROOT/etc/motd.in" <<'MOTD'
 \033[1;38;2;233;84;32m  ●\033[0m 用户 \033[1mubuntu\033[0m (sudo)   密码 \033[1m123456\033[0m   root 密码 \033[1m123456\033[0m
-\033[1;38;2;233;84;32m  ●\033[0m 图形桌面  LightDM 已启动，登录时右上角会话菜单可选 LXQt / XFCE  \033[2m(登录 ubuntu / 密码 123456；点右侧显示器图标切到 framebuffer)\033[0m
+\033[1;38;2;233;84;32m  ●\033[0m 图形桌面  LightDM 已启动，右上角菜单可选 LXQt / XFCE 会话，也可切换 中文 / English  \033[2m(登录 ubuntu / 密码 123456；点右侧显示器图标切到 framebuffer)\033[0m
+\033[1;38;2;233;84;32m  ●\033[0m 中英双语  默认 zh_CN.UTF-8 中文界面；\033[1m sudo ubuntui-language zh|en \033[0m 切换并重新登录  \033[2m(Noto CJK 已内置)\033[0m
+\033[1;38;2;233;84;32m  ●\033[0m 中文输入  桌面内按 \033[1mCtrl+Space\033[0m 切换拼音 (fcitx5)；若无反应: ps | grep fcitx5
 \033[1;38;2;233;84;32m  ●\033[0m 查看设备  \033[1mvulkaninfo --summary\033[0m | \033[1meglinfo\033[0m | \033[1mes2_info\033[0m | dmesg | grep -i virtio_gpu
 \033[1;38;2;233;84;32m  ●\033[0m 屏幕 3D   \033[1msudo glmark2-es2-drm\033[0m | \033[1msudo glmark2-drm\033[0m  \033[2m(tty1 · Ctrl+C 退出)\033[0m
 MOTD
