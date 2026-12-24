@@ -396,6 +396,70 @@ echo "系统界面语言已切换为 $LOCALE；注销并重新登录后生效。
 LANGSWITCH
 chmod 755 "$ROOT/usr/local/bin/ubuntui-language"
 
+echo "== LXQt 首启预配置：跳过窗口管理器欢迎框 + 手机紧凑面板 + 中文字体"
+mkdir -p "$ROOT/etc/xdg/lxqt" "$ROOT/etc/skel/.config/lxqt" "$ROOT/home/$U/.config/lxqt"
+
+cat > "$ROOT/etc/xdg/lxqt/session.conf" <<'LXQT_SESSION'
+[General]
+window_manager=openbox
+leave_confirmation=false
+LXQT_SESSION
+
+cat > "$ROOT/etc/xdg/lxqt/lxqt.conf" <<'LXQT_MAIN'
+[General]
+theme=Clearlooks
+icon_theme=Adwaita
+single_click_activate=false
+tool_button_style=ToolButtonTextBesideIcon
+
+[Qt]
+style=Fusion
+LXQT_MAIN
+
+cat > "$ROOT/etc/xdg/lxqt/panel.conf" <<'LXQT_PANEL'
+panels=panel1
+
+[panel1]
+plugins=fancymenu,taskbar,statusnotifier,worldclock,showdesktop
+position=Bottom
+desktop=0
+
+[fancymenu]
+type=fancymenu
+alignment=Left
+filterClear=true
+autoSel=true
+autoSelDelay=150
+
+[taskbar]
+type=taskbar
+buttonWidth=160
+closeOnMiddleClick=true
+groupingEnabled=false
+
+[statusnotifier]
+alignment=Right
+type=statusnotifier
+
+[worldclock]
+type=worldclock
+
+[showdesktop]
+alignment=Right
+type=showdesktop
+LXQT_PANEL
+chmod 644 "$ROOT/etc/xdg/lxqt/session.conf" "$ROOT/etc/xdg/lxqt/lxqt.conf" "$ROOT/etc/xdg/lxqt/panel.conf"
+
+# LXQt::Settings 会优先读用户目录；预置一份到 ubuntu 与 /etc/skel，
+# 否则首次进入 LXQt 时 window_manager 为空会弹出宽度超出手机竖屏的 WmSelectDialog。
+for d in "$ROOT/home/$U" "$ROOT/etc/skel"; do
+  mkdir -p "$d/.config/lxqt"
+  cp "$ROOT/etc/xdg/lxqt/session.conf" "$ROOT/etc/xdg/lxqt/lxqt.conf" "$ROOT/etc/xdg/lxqt/panel.conf" "$d/.config/lxqt/"
+done
+UBUNTU_UID_GID=$(awk -F: -v u="$U" '$1==u{print $3":"$4}' "$ROOT/etc/passwd")
+chown -R "$UBUNTU_UID_GID" "$ROOT/home/$U/.config"
+chmod -R u+rwX,go+rX "$ROOT/home/$U/.config"
+
 echo "== 清理镜像身份与临时状态"
 : > "$ROOT/etc/machine-id"
 rm -f "$ROOT/var/lib/dbus/machine-id"

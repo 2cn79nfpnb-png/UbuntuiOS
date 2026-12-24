@@ -68,7 +68,7 @@ UbuntuiOS is a fork of [Kernarium](https://github.com/imxieyi/Kernarium) that bu
 2. **First launch**: the app copies the bundled Ubuntu image to its Documents folder (~3.1 GB). Give it a moment.
 3. The app opens on the **real serial console log** (ttyS0). Tap the **display / terminal** floating button to switch to the **framebuffer** — that is where the graphical LightDM login screen appears. The keyboard button toggles the soft keyboard.
 4. **At LightDM**: select user `ubuntu` and enter password `123456`. In the top bar, use the **language** indicator for 中文 / English and the **session** indicator to choose **LXQt** or **XFCE** (default: LXQt).
-5. **On the desktop**: layout is scaled 2× for phone screens. Press **Ctrl+Space** to switch between English keyboard and Chinese Pinyin input.
+5. **On the desktop**: layout is scaled 2× for phone screens; rotate to **landscape** for a roomier view. Press **Ctrl+Space** to switch between English keyboard and Chinese Pinyin input. LXQt starts with Openbox and a compact phone panel preconfigured — no first-run window-manager wizard.
 6. **Network**: systemd-networkd + netplan DHCP over slirp; `ip a` should show an address around `10.0.2.15`. External network access works out of the box.
 
 You can also sign in directly on the serial console (ttyS0) with `ubuntu` / `123456` or `root` / `123456`.
@@ -228,7 +228,7 @@ UbuntuiOS 基于 [Kernarium](https://github.com/imxieyi/Kernarium) 运行时改�
 2. **首次启动**：App 会把内置 Ubuntu 镜像复制到 Documents（约 3.1 GB），稍等片刻。
 3. App 默认显示**真实串口启动日志**（ttyS0）。点右侧的**显示器 / 终端**悬浮按钮切到 **framebuffer**，就能看到图形化 LightDM 登录界面；键盘按钮用于呼出 / 收起软键盘。
 4. **LightDM 登录**：选择用户 `ubuntu`，输入密码 `123456`。顶部栏的**语言**菜单可切换 中文 / English，**会话**菜单可选 **LXQt** 或 **XFCE**（默认 LXQt）。
-5. **进入桌面**：界面已按 2× 缩放适配手机屏幕；按 **Ctrl+Space** 在英文键盘与中文拼音之间切换。
+5. **进入桌面**：界面已按 2× 缩放适配手机屏幕，**横屏**视野更宽敞；按 **Ctrl+Space** 在英文键盘与中文拼音之间切换。LXQt 已预置 Openbox 与手机紧凑面板，不会再弹首次窗口管理器向导。
 6. **网络**：systemd-networkd + netplan 通过 slirp 自动 DHCP；`ip a` 应能看到 `10.0.2.15` 左右的地址，外部网络开箱可用。
 
 也可以直接在串口控制台（ttyS0）用 `ubuntu` / `123456` 或 `root` / `123456` 登录。
