@@ -63,6 +63,8 @@ apt-get "${APT_OPTS[@]}" -y --download-only --no-install-recommends install \
   language-pack-gnome-zh-hans language-pack-gnome-zh-hans-base \
   language-pack-en language-pack-gnome-en \
   ibus ibus-gtk3 ibus-gtk4 ibus-libpinyin gir1.2-ibus-1.0 im-config dconf-cli \
+  libglib2.0-bin desktop-file-utils gtk-update-icon-cache shared-mime-info \
+  xdg-user-dirs xdg-user-dirs-gtk \
   dbus-x11 xwayland
 DEBS="$WORK/rootfs/var/cache/apt/archives"
 for deb in "$DEBS"/*.deb; do
