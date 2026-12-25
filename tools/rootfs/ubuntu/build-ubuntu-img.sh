@@ -89,7 +89,16 @@ bash "$(dirname "$0")/ubuntu-kernarium.sh" "$WORK/rootfs"
 
 echo "== 刷新 guest 桌面缓存（GSettings / GIO / gdk-pixbuf / GTK 输入法 / 图标）"
 if [ "$(uname -m)" = "aarch64" ] && [ "$(id -u)" = "0" ]; then
-  chroot "$WORK/rootfs" /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas
+  echo "-- 诊断: $(readlink -f "$WORK/rootfs/usr/bin/glib-compile-schemas")"
+  ls -l "$WORK/rootfs/usr/bin/glib-compile-schemas" "$WORK/rootfs/lib/ld-linux-aarch64.so.1" "$WORK/rootfs/usr/bin/dconf" 2>&1 || true
+  if ! chroot "$WORK/rootfs" /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas; then
+    echo "警告: 容器内 glib-compile-schemas 失败，改用宿主工具编译 schema" >&2
+    if command -v glib-compile-schemas >/dev/null 2>&1; then
+      glib-compile-schemas "$WORK/rootfs/usr/share/glib-2.0/schemas"
+    else
+      echo "警告: 宿主也无 glib-compile-schemas，跳过" >&2
+    fi
+  fi
   if [ -x "$WORK/rootfs/usr/sbin/locale-gen" ]; then
     echo "== 生成中英文 locale（en_US.UTF-8 / zh_CN.UTF-8）"
     chroot "$WORK/rootfs" /usr/sbin/locale-gen
