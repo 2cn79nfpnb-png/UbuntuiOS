@@ -47,20 +47,6 @@ for g in sudo adm video render input audio plugdev; do
   add_group_member "$g" "$U"
 done
 
-echo "== greetd / Phrog 系统账号"
-if ! grep -q '^_greetd:' "$ROOT/etc/group"; then
-  groupadd -R "$ROOT" --system _greetd
-fi
-if ! grep -q '^_greetd:' "$ROOT/etc/passwd"; then
-  useradd -R "$ROOT" --system --gid _greetd --home-dir /var/lib/greetd \
-    --no-create-home --shell /usr/sbin/nologin _greetd
-fi
-mkdir -p "$ROOT/var/lib/greetd"
-chown "$(awk -F: '$1=="_greetd"{print $3":"$4}' "$ROOT/etc/passwd")" "$ROOT/var/lib/greetd"
-for g in video render input audio plugdev; do
-  add_group_member "$g" _greetd
-done
-
 echo "== 关闭 cloud-init"
 # 云镜像的 cloud.cfg 会给默认用户 ubuntu 设置 lock_passwd: True；即使 datasource=None，
 # cloud-init 的 config 阶段仍会跑 users-groups 模块把已设好的 ubuntu 密码锁掉（passwd -l），
@@ -159,76 +145,14 @@ SUBSYSTEM=="drm", KERNEL=="renderD*", GROUP="render", MODE="0666"
 SUBSYSTEM=="drm", KERNEL=="card*", GROUP="video", MODE="0660"
 UDEV
 
-echo "== Phosh 手机桌面：Phrog + greetd 自动启动"
-# 仓库 tools/rootfs/desktop/setup/phrog 的既有约定：清空 phoc.ini，
-# 让 Phoc 使用 Virtio-GPU EDID 给出的原生分辨率与密度，而不是固定的 720x1440 模式。
-mkdir -p "$ROOT/etc/phosh" "$ROOT/etc/phrog"
-: > "$ROOT/etc/phosh/phoc.ini"
-: > "$ROOT/etc/phrog/phoc.ini"
-chmod 644 "$ROOT/etc/phosh/phoc.ini" "$ROOT/etc/phrog/phoc.ini"
-
-# phosh-osk-stevia 的 postinst 本来用 update-alternatives 创建这两个链接；
-# 这里只做 dpkg-deb -x，必须手工补上，否则 gnome-session 找不到 sm.puri.OSK0。
-if [ -f "$ROOT/usr/share/phosh-osk-stevia/mobi.phosh.Stevia.desktop" ]; then
-  mkdir -p "$ROOT/usr/share/applications" "$ROOT/usr/lib/systemd/user"
-  ln -sf /usr/share/phosh-osk-stevia/mobi.phosh.Stevia.desktop \
-    "$ROOT/usr/share/applications/sm.puri.OSK0.desktop"
-  ln -sf /usr/share/phosh-osk-stevia/mobi.phosh.Stevia.service \
-    "$ROOT/usr/lib/systemd/user/mobi.phosh.OSK.service"
-fi
-
-# graphical.target 通过 display-manager.service 拉起 LightDM，锁屏可二选一进入 LXQt / XFCE。
-mkdir -p "$ROOT/etc/systemd/system/graphical.target.wants"
-ln -sf /usr/lib/systemd/system/lightdm.service "$ROOT/etc/systemd/system/display-manager.service"
-rm -f "$ROOT/etc/systemd/system/graphical.target.wants/phosh.service"
-
-# 默认壁纸（不额外塞 39MB 的 gnome-backgrounds 包）
-mkdir -p "$ROOT/usr/share/backgrounds"
-cat > "$ROOT/usr/share/backgrounds/ubuntui-os.svg" <<'SVG'
-<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="3120" viewBox="0 0 720 1560" preserveAspectRatio="xMidYMid slice">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#f07b2f"/>
-      <stop offset="0.45" stop-color="#e95420"/>
-      <stop offset="1" stop-color="#5e2750"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="0.18" cy="0.12" r="0.8">
-      <stop offset="0" stop-color="#ffd2a8" stop-opacity="0.55"/>
-      <stop offset="1" stop-color="#ffd2a8" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect width="720" height="1560" fill="url(#bg)"/>
-  <rect width="720" height="1560" fill="url(#glow)"/>
-  <circle cx="610" cy="190" r="210" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="2"/>
-  <circle cx="610" cy="190" r="150" fill="none" stroke="#ffffff" stroke-opacity="0.13" stroke-width="2"/>
-  <circle cx="70" cy="1340" r="250" fill="#2c001e" fill-opacity="0.26"/>
-  <circle cx="700" cy="1180" r="110" fill="#ffb37a" fill-opacity="0.18"/>
-  <g fill="#ffffff" font-family="DejaVu Sans, sans-serif">
-    <circle cx="360" cy="650" r="54" fill="#e95420" stroke="#ffffff" stroke-opacity="0.9" stroke-width="10"/>
-    <circle cx="360" cy="650" r="76" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="6"/>
-    <text x="360" y="790" text-anchor="middle" font-size="62" font-weight="bold" letter-spacing="1">UbuntuiOS</text>
-    <text x="360" y="838" text-anchor="middle" font-size="23" fill-opacity="0.86">Ubuntu 26.04.1 LTS · LXQt / XFCE · arm64</text>
-  </g>
-</svg>
-SVG
-chmod 644 "$ROOT/usr/share/backgrounds/ubuntui-os.svg"
-OVERRIDE="$ROOT/usr/share/glib-2.0/schemas/00_mobi.Phosh.gschema.override"
-if [ -f "$OVERRIDE" ]; then
-  sed -i 's#file:///usr/share/backgrounds/gnome/blobs-d.svg#file:///usr/share/backgrounds/ubuntui-os.svg#g; s#file:///usr/share/backgrounds/gnome/blobs-l.svg#file:///usr/share/backgrounds/ubuntui-os.svg#g; s/^idle-delay=60$/idle-delay=0/' "$OVERRIDE"
-  # 这是专用的 Phosh 手机系统，把 [schema:Phosh] 的桌面专属默认值改成全局默认，
-  # 这样不依赖 XDG_CURRENT_DESKTOP，也让旧版 x86 主机上的 glib-compile-schemas 能正确应用。
-  sed -i 's/^\(\[[^]]*\):Phosh\]$/\1]/' "$OVERRIDE"
-fi
-
-# 双桌面由 LightDM 会话选择，不在 /etc/environment 里写死 XDG_CURRENT_DESKTOP=Phosh；
-# 同时给所有 X11 会话注入 fcitx5 输入法环境变量（语言本身由 /etc/default/locale / LightDM 控制）。
+# 输入法环境变量：GNOME Wayland 使用标准 IBus（GNOME Shell 内置集成），Xwayland 应用也走 IBus。
 if [ -f "$ROOT/etc/environment" ]; then
   sed -i '/^XDG_CURRENT_DESKTOP=/d; /^\(LANG\|LANGUAGE\|LC_ALL\|XMODIFIERS\|GTK_IM_MODULE\|QT_IM_MODULE\|SDL_IM_MODULE\)=/d' "$ROOT/etc/environment"
   cat >> "$ROOT/etc/environment" <<'ENVIRON'
-XMODIFIERS=@im=fcitx
-GTK_IM_MODULE=fcitx
-QT_IM_MODULE=fcitx
-SDL_IM_MODULE=fcitx
+XMODIFIERS=@im=ibus
+GTK_IM_MODULE=ibus
+QT_IM_MODULE=ibus
+SDL_IM_MODULE=ibus
 ENVIRON
   chmod 644 "$ROOT/etc/environment"
 fi
@@ -240,114 +164,94 @@ ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Kernar
 RULES
 chmod 644 "$ROOT/etc/udev/rules.d/59-kernarium-input.rules"
 
-echo "== LXQt / XFCE 双桌面 + LightDM 登录选择"
-# LightDM 包只解包、不跑 postinst，手工创建 lightdm 系统账号和目录。
-if ! grep -q '^lightdm:' "$ROOT/etc/group"; then
-  groupadd -R "$ROOT" --system lightdm
+echo "== Ubuntu 标准桌面：GDM3 + GNOME 50 (Wayland) + 手机 2× 缩放"
+# GDM3 的 postinst 只创建 gdm 系统账号；dpkg-deb -x 不执行 postinst，这里手工补。
+if command -v systemd-sysusers >/dev/null 2>&1; then
+  # 所有 deb 都只做 dpkg-deb -x，没跑 postinst；统一按 /usr/lib/sysusers.d 补建
+  # gdm、colord、geoclue、localsearch 等 GNOME 服务账号。
+  systemd-sysusers --root="$ROOT" >/dev/null 2>&1 || true
 fi
-if ! grep -q '^lightdm:' "$ROOT/etc/passwd"; then
-  useradd -R "$ROOT" --system --gid lightdm --home-dir /var/lib/lightdm \
-    --no-create-home --shell /bin/false lightdm
+if ! grep -q '^gdm:' "$ROOT/etc/group"; then
+  groupadd -R "$ROOT" --system gdm
 fi
-mkdir -p "$ROOT/var/lib/lightdm" "$ROOT/var/log/lightdm"
-LIGHTDM_UID_GID=$(awk -F: '$1=="lightdm"{print $3":"$4}' "$ROOT/etc/passwd")
-chown "$LIGHTDM_UID_GID" "$ROOT/var/lib/lightdm" "$ROOT/var/log/lightdm"
-chmod 750 "$ROOT/var/lib/lightdm"
+if ! grep -q '^gdm:' "$ROOT/etc/passwd"; then
+  useradd -R "$ROOT" --system --gid gdm --home-dir /var/lib/gdm3 \
+    --no-create-home --shell /bin/false gdm
+fi
+mkdir -p "$ROOT/var/lib/gdm3/.config" "$ROOT/var/lib/gdm3/.local" \
+  "$ROOT/var/cache/gdm" "$ROOT/var/log/gdm3"
+GDM_UID_GID=$(awk -F: '$1=="gdm"{print $3":"$4}' "$ROOT/etc/passwd")
+chown -R "$GDM_UID_GID" "$ROOT/var/lib/gdm3" "$ROOT/var/cache/gdm" "$ROOT/var/log/gdm3"
+chmod 711 "$ROOT/var/lib/gdm3"
 for g in video render input audio plugdev; do
-  add_group_member "$g" lightdm
+  add_group_member "$g" gdm
 done
 
-# lightdm-gtk-greeter 的 postinst 会用 update-alternatives 建这个链接。
-if [ -f "$ROOT/usr/share/xgreeters/lightdm-gtk-greeter.desktop" ]; then
-  ln -sf lightdm-gtk-greeter.desktop "$ROOT/usr/share/xgreeters/lightdm-greeter.desktop"
+# 默认显示管理器改为 GDM3（标准 Ubuntu 桌面登录界面）
+mkdir -p "$ROOT/etc/systemd/system/graphical.target.wants"
+ln -sf /usr/lib/systemd/system/gdm.service "$ROOT/etc/systemd/system/display-manager.service"
+printf '/usr/sbin/gdm3\n' > "$ROOT/etc/X11/default-display-manager"
+chmod 644 "$ROOT/etc/X11/default-display-manager"
+cat > "$ROOT/etc/gdm3/custom.conf" <<'GDM_CFG'
+[daemon]
+WaylandEnable=true
+AutomaticLoginEnable=false
+
+[security]
+
+[debug]
+GDM_CFG
+
+# GDM greeter 的 dconf 默认值（/usr/share/gdm/dconf/90-debian-settings 指向 /etc/gdm3/greeter.dconf-defaults）
+cp -f "$ROOT/usr/share/gdm/greeter.dconf-defaults" "$ROOT/etc/gdm3/greeter.dconf-defaults"
+chmod 644 "$ROOT/etc/gdm3/greeter.dconf-defaults"
+# 追加独立 dconf 片段，不修改发行版原文件（generate-config 会编译整个 /usr/share/gdm/dconf）
+cat > "$ROOT/usr/share/gdm/dconf/99-ubuntui" <<'GDM_DCONF'
+[org/gnome/desktop/interface]
+text-scaling-factor=1.5
+gtk-theme='Yaru'
+icon-theme='Yaru'
+cursor-theme='Yaru'
+font-name='Ubuntu Sans 11'
+
+[org/gnome/login-screen]
+disable-user-list=false
+GDM_DCONF
+chmod 644 "$ROOT/usr/share/gdm/dconf/99-ubuntui"
+
+# iPhone 原生 1206×2622 屏幕约 480 PPI；GNOME Wayland 用 2× 整数缩放（横屏 1311×603、竖屏 603×1311 逻辑像素）。
+# 不写死 mode，旋转屏幕后仍只对 Virtual-1 应用比例；EDID 厂商为 UML、产品 0x0001。
+cat > "$ROOT/var/lib/gdm3/.config/monitors.xml" <<'MONITORS'
+<monitors version="2">
+  <configuration>
+    <logicalmonitor>
+      <x>0</x>
+      <y>0</y>
+      <scale>2</scale>
+      <primary>yes</primary>
+      <monitor>
+        <monitorspec>
+          <connector>Virtual-1</connector>
+          <vendor>UML</vendor>
+          <product>0x0001</product>
+          <serial>0x00000000</serial>
+        </monitorspec>
+      </monitor>
+    </logicalmonitor>
+  </configuration>
+</monitors>
+MONITORS
+chown "$GDM_UID_GID" "$ROOT/var/lib/gdm3/.config/monitors.xml"
+chmod 644 "$ROOT/var/lib/gdm3/.config/monitors.xml"
+
+# gnome-terminal 的 postinst 本应注册 x-terminal-emulator；手工补齐替代链接。
+if [ -x "$ROOT/usr/bin/gnome-terminal" ] && [ ! -e "$ROOT/usr/bin/x-terminal-emulator" ]; then
+  mkdir -p "$ROOT/etc/alternatives"
+  ln -sf /usr/bin/gnome-terminal "$ROOT/etc/alternatives/x-terminal-emulator"
+  ln -sf /etc/alternatives/x-terminal-emulator "$ROOT/usr/bin/x-terminal-emulator"
 fi
 
-# LightDM 只在 xsessions 里列出 LXQt / XFCE，不再显示 Phosh 入口。
-rm -f "$ROOT/usr/share/wayland-sessions/phosh.desktop"
-
-mkdir -p "$ROOT/etc/lightdm/lightdm.conf.d" "$ROOT/etc/lightdm/lightdm-gtk-greeter.conf.d" \
-  "$ROOT/etc/X11/xorg.conf.d" "$ROOT/etc/X11/Xsession.d"
-cat > "$ROOT/etc/lightdm/lightdm.conf.d/50-ubuntui.conf" <<'LDM'
-[Seat:*]
-greeter-session=lightdm-gtk-greeter
-user-session=lxqt
-greeter-hide-users=false
-greeter-show-manual-login=true
-allow-guest=false
-LDM
-cat > "$ROOT/etc/lightdm/lightdm-gtk-greeter.conf.d/50-ubuntui.conf" <<'GREETER'
-[greeter]
-theme-name=Adwaita
-icon-theme-name=Adwaita
-font-name=Noto Sans CJK SC 18
-xft-antialias=true
-xft-dpi=144
-xft-hintstyle=slight
-xft-rgba=rgb
-background=#2c001e
-indicators=~host;~spacer;~language;~session;~clock;~power;
-clock-format=%d %b, %H:%M
-GREETER
-
-# 去掉 Xorg 的自动休眠/熄屏时间；Virtio-GPU 走内核 modesetting 驱动。
-cat > "$ROOT/etc/X11/xorg.conf.d/10-ubuntui.conf" <<'XORG'
-Section "ServerFlags"
-    Option "BlankTime" "0"
-    Option "StandbyTime" "0"
-    Option "SuspendTime" "0"
-    Option "OffTime" "0"
-EndSection
-XORG
-
-# iPhone 原生物理分辨率很高（约 460 PPI），Xorg 会把这个 PPI 当成 DPI。
-# 若不固定 Xft.dpi，Qt/GTK 会先按 400+ DPI 放大字体，再叠加 QT_SCALE_FACTOR，
-# 导致 LXQt 菜单字体暴涨、右侧“喜爱/全部应用”被裁切。
-# 这里固定 Xft.dpi=96，再用整数 3× 缩放：1206×2622 → 402×874 逻辑像素
-# （等同 iPhone 的 @3x 点尺寸），图标、面板与菜单都能完整落在屏幕内。
-mkdir -p "$ROOT/etc/X11/Xresources"
-cat > "$ROOT/etc/X11/Xresources/99ubuntui-dpi" <<'DPI'
-Xft.dpi: 96
-Xcursor.size: 48
-DPI
-chmod 644 "$ROOT/etc/X11/Xresources/99ubuntui-dpi"
-
-cat > "$ROOT/etc/X11/Xsession.d/99ubuntui-scale" <<'SCALE'
-if [ -r "$HOME/.config/ubuntui-scale" ]; then
-  . "$HOME/.config/ubuntui-scale"
-fi
-case "${UBUNTUI_SCALE:-3}" in
-  1|2|3|4) ;;
-  *) UBUNTUI_SCALE=3 ;;
-esac
-export QT_SCALE_FACTOR="$UBUNTUI_SCALE"
-export QT_AUTO_SCREEN_SCALE_FACTOR=0
-export QT_FONT_DPI=96
-export GDK_SCALE="$UBUNTUI_SCALE"
-export GDK_DPI_SCALE=1
-export XMODIFIERS=@im=fcitx
-export GTK_IM_MODULE=fcitx
-export QT_IM_MODULE=fcitx
-export SDL_IM_MODULE=fcitx
-SCALE
-chmod 644 "$ROOT/etc/X11/Xsession.d/99ubuntui-scale"
-
-# 运行中可选缩放：ubuntui-scale 2|3|4（写用户配置，注销重登生效）。
-cat > "$ROOT/usr/local/bin/ubuntui-scale" <<'SCALECMD'
-#!/bin/sh
-case "$1" in
-  1|2|3|4) ;;
-  *)
-    echo "用法: ubuntui-scale 1|2|3|4（默认 3；请用 ubuntu 用户执行，不要加 sudo）" >&2
-    exit 1
-    ;;
-esac
-mkdir -p "$HOME/.config"
-printf 'UBUNTUI_SCALE=%s\n' "$1" > "$HOME/.config/ubuntui-scale"
-echo "已设置界面缩放为 ${1}×；注销并重新登录 LXQt / XFCE 后生效。"
-SCALECMD
-chmod 755 "$ROOT/usr/local/bin/ubuntui-scale"
-
-echo "== 中英双语支持：locale / 字体 / fcitx5 拼音输入法 / 语言切换"
+echo "== 中英双语支持：locale / 字体 / IBus 拼音输入法 / 语言切换"
 # 生成 en_US.UTF-8 与 zh_CN.UTF-8（真正的 localedef 由 build-ubuntu-img.sh 在 arm64 chroot 里执行）
 if [ -f "$ROOT/etc/locale.gen" ]; then
   sed -i -E 's/^#[[:space:]]*(en_US\.UTF-8[[:space:]]+UTF-8)/\1/; s/^#[[:space:]]*(zh_CN\.UTF-8[[:space:]]+UTF-8)/\1/' "$ROOT/etc/locale.gen"
@@ -355,62 +259,25 @@ else
   printf 'en_US.UTF-8 UTF-8\nzh_CN.UTF-8 UTF-8\n' > "$ROOT/etc/locale.gen"
 fi
 
-# 默认中文界面，英文作为第二语言回退；LightDM 右上角语言菜单可切 English。
+# 默认中文界面，英文作为第二语言回退（GDM 登录界面右上角可切语言）。
 cat > "$ROOT/etc/default/locale" <<'LOCALE'
 LANG=zh_CN.UTF-8
 LANGUAGE=zh_CN:en_US
 LOCALE
 chmod 644 "$ROOT/etc/default/locale"
 
-# 中文字体优先级：简体中文优先 Noto Sans CJK SC，保留 DejaVu 作为西文字体。
+# 字体：西文优先 Ubuntu Sans（标准 Ubuntu 外观），中文回退 Noto Sans CJK SC。
 mkdir -p "$ROOT/etc/fonts"
 cat > "$ROOT/etc/fonts/local.conf" <<'FONTCONF'
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <fontconfig>
-  <match target="pattern">
-    <test name="lang" compare="contains"><string>zh</string></test>
-    <edit name="family" mode="prepend_first" binding="strong"><string>Noto Sans CJK SC</string></edit>
-  </match>
-  <alias><family>sans-serif</family><prefer><family>DejaVu Sans</family><family>Noto Sans CJK SC</family><family>Noto Color Emoji</family></prefer></alias>
-  <alias><family>serif</family><prefer><family>DejaVu Serif</family><family>Noto Serif CJK SC</family></prefer></alias>
-  <alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family><family>Noto Sans Mono CJK SC</family></prefer></alias>
+  <alias><family>sans-serif</family><prefer><family>Ubuntu Sans</family><family>Noto Sans CJK SC</family><family>Noto Color Emoji</family></prefer></alias>
+  <alias><family>serif</family><prefer><family>Ubuntu Serif</family><family>Noto Serif CJK SC</family></prefer></alias>
+  <alias><family>monospace</family><prefer><family>Ubuntu Sans Mono</family><family>Noto Sans Mono CJK SC</family></prefer></alias>
 </fontconfig>
 FONTCONF
 chmod 644 "$ROOT/etc/fonts/local.conf"
-
-# fcitx5：处于非激活状态时按英文键盘输入；Ctrl+Space 激活拼音（简体中文），再按一次回到英文。
-mkdir -p "$ROOT/etc/xdg/fcitx5" "$ROOT/etc/xdg/autostart"
-cat > "$ROOT/etc/xdg/fcitx5/profile" <<'FCITX'
-[Groups/0]
-Name=Default
-Default Layout=us
-DefaultIM=pinyin
-
-[Groups/0/Items/0]
-Name=keyboard-us
-Layout=
-
-[Groups/0/Items/1]
-Name=pinyin
-Layout=
-
-[GroupOrder]
-0=Default
-FCITX
-chmod 644 "$ROOT/etc/xdg/fcitx5/profile"
-cat > "$ROOT/etc/xdg/autostart/ubuntui-fcitx5.desktop" <<'AUTOSTART'
-[Desktop Entry]
-Type=Application
-Name=Fcitx 5
-Name[zh_CN]=Fcitx 5 输入法
-Comment=Start Fcitx 5 input method (Ctrl+Space switches English / Chinese pinyin)
-Exec=fcitx5 -d
-OnlyShowIn=LXQt;XFCE;
-NoDisplay=true
-X-GNOME-Autostart-enabled=true
-AUTOSTART
-chmod 644 "$ROOT/etc/xdg/autostart/ubuntui-fcitx5.desktop"
 
 # 命令行一键切换系统界面语言（注销重新登录后生效）。
 cat > "$ROOT/usr/local/bin/ubuntui-language" <<'LANGSWITCH'
@@ -425,74 +292,89 @@ esac
 [ "$(id -u)" = 0 ] || { echo "请用 sudo 运行: sudo ubuntui-language $1"; exit 1; }
 printf 'LANG=%s\nLANGUAGE=%s\n' "$LOCALE" "$LANG_LIST" > /etc/default/locale
 U="${SUDO_USER:-$(awk -F: '$3==1000{print $1;exit}' /etc/passwd)}"
-if [ -n "${U:-}" ] && [ -f "/var/lib/AccountsService/users/$U" ]; then
-  sed -i '/^Language=/d' "/var/lib/AccountsService/users/$U"
+if [ -n "${U:-}" ]; then
+  F="/var/lib/AccountsService/users/$U"
+  if [ -f "$F" ]; then
+    sed -i '/^Language=/d' "$F"
+    printf 'Language=%s\n' "$LOCALE" >> "$F"
+  fi
 fi
 echo "系统界面语言已切换为 $LOCALE；注销并重新登录后生效。"
 LANGSWITCH
 chmod 755 "$ROOT/usr/local/bin/ubuntui-language"
 
-echo "== LXQt 首启预配置：跳过窗口管理器欢迎框 + 手机紧凑面板 + 中文字体"
-mkdir -p "$ROOT/etc/xdg/lxqt" "$ROOT/etc/skel/.config/lxqt" "$ROOT/home/$U/.config/lxqt"
-
-cat > "$ROOT/etc/xdg/lxqt/session.conf" <<'LXQT_SESSION'
-[General]
-window_manager=openbox
-leave_confirmation=false
-LXQT_SESSION
-
-cat > "$ROOT/etc/xdg/lxqt/lxqt.conf" <<'LXQT_MAIN'
-[General]
-theme=Clearlooks
-icon_theme=Adwaita
-single_click_activate=false
-tool_button_style=ToolButtonTextBesideIcon
-
-[Qt]
-style=Fusion
-LXQT_MAIN
-
-cat > "$ROOT/etc/xdg/lxqt/panel.conf" <<'LXQT_PANEL'
-[General]
-panels=panel1
-
-[panel1]
-plugins=fancymenu,taskbar,statusnotifier,worldclock
-position=Bottom
-height=34
-iconSize=20
-desktop=0
-
-[fancymenu]
-type=fancymenu
-alignment=Left
-filterClear=true
-autoSel=true
-autoSelDelay=150
-
-[taskbar]
-type=taskbar
-buttonWidth=64
-closeOnMiddleClick=true
-groupingEnabled=false
-
-[statusnotifier]
-alignment=Right
-type=statusnotifier
-
-[worldclock]
-type=worldclock
-LXQT_PANEL
-chmod 644 "$ROOT/etc/xdg/lxqt/session.conf" "$ROOT/etc/xdg/lxqt/lxqt.conf" "$ROOT/etc/xdg/lxqt/panel.conf"
-
-# LXQt::Settings 会优先读用户目录；预置一份到 ubuntu 与 /etc/skel，
-# 否则首次进入 LXQt 时 window_manager 为空会弹出宽度超出手机竖屏的 WmSelectDialog。
-for d in "$ROOT/home/$U" "$ROOT/etc/skel"; do
-  mkdir -p "$d/.config/lxqt"
-  cp "$ROOT/etc/xdg/lxqt/session.conf" "$ROOT/etc/xdg/lxqt/lxqt.conf" "$ROOT/etc/xdg/lxqt/panel.conf" "$d/.config/lxqt/"
-done
+echo "== GNOME 系统级默认设置（dconf）与 ubuntu 账户会话"
 UBUNTU_UID_GID=$(awk -F: -v u="$U" '$1==u{print $3":"$4}' "$ROOT/etc/passwd")
+mkdir -p "$ROOT/etc/dconf/db/local.d" "$ROOT/etc/dconf/profile" "$ROOT/var/lib/AccountsService/users"
+cat > "$ROOT/etc/dconf/profile/user" <<'DPROFILE'
+user-db:user
+system-db:local
+DPROFILE
+cat > "$ROOT/etc/dconf/db/local.d/00-ubuntui" <<'DCONF'
+[org/gnome/desktop/interface]
+scaling-factor=uint32 2
+text-scaling-factor=1.25
+gtk-theme='Yaru'
+icon-theme='Yaru'
+cursor-theme='Yaru'
+font-name='Ubuntu Sans 11'
+document-font-name='Ubuntu Sans 11'
+monospace-font-name='Ubuntu Sans Mono 11'
+
+[org/gnome/desktop/input-sources]
+sources=[('xkb', 'us'), ('ibus', 'libpinyin')]
+xkb-options=[]
+per-window=false
+
+[org/gnome/desktop/session]
+idle-delay=uint32 0
+
+[org/gnome/settings-daemon/plugins/power]
+sleep-inactive-ac-timeout=0
+sleep-inactive-battery-timeout=0
+
+[org/gnome/desktop/screensaver]
+lock-enabled=false
+DCONF
+chmod 644 "$ROOT/etc/dconf/profile/user" "$ROOT/etc/dconf/db/local.d/00-ubuntui"
+
+# AccountsService：让 GDM 直接显示 ubuntu 用户并默认进入标准 Ubuntu 会话（ubuntu.desktop）。
+cat > "$ROOT/var/lib/AccountsService/users/$U" <<'ACCT'
+[User]
+Language=zh_CN.UTF-8
+Session=ubuntu
+XSession=ubuntu
+SystemAccount=false
+ACCT
+chmod 600 "$ROOT/var/lib/AccountsService/users/$U"
+mkdir -p "$ROOT/var/lib/AccountsService/icons"
+
+# 用户会话同样应用 2× 缩放（与 GDM greeter 保持一致），并预置到 /etc/skel。
+mkdir -p "$ROOT/home/$U/.config" "$ROOT/etc/skel/.config"
+cat > "$ROOT/var/lib/gdm3/.config/monitors.xml" "$ROOT/home/$U/.config/monitors.xml" <<'MONITORS2'
+<monitors version="2">
+  <configuration>
+    <logicalmonitor>
+      <x>0</x>
+      <y>0</y>
+      <scale>2</scale>
+      <primary>yes</primary>
+      <monitor>
+        <monitorspec>
+          <connector>Virtual-1</connector>
+          <vendor>UML</vendor>
+          <product>0x0001</product>
+          <serial>0x00000000</serial>
+        </monitorspec>
+      </monitor>
+    </logicalmonitor>
+  </configuration>
+</monitors>
+MONITORS2
+cp -f "$ROOT/home/$U/.config/monitors.xml" "$ROOT/etc/skel/.config/monitors.xml"
 chown -R "$UBUNTU_UID_GID" "$ROOT/home/$U/.config"
+chown "$GDM_UID_GID" "$ROOT/var/lib/gdm3/.config/monitors.xml"
+chmod 644 "$ROOT/home/$U/.config/monitors.xml" "$ROOT/var/lib/gdm3/.config/monitors.xml" "$ROOT/etc/skel/.config/monitors.xml"
 chmod -R u+rwX,go+rX "$ROOT/home/$U/.config"
 
 echo "== 清理镜像身份与临时状态"
@@ -526,9 +408,9 @@ chmod 755 "$ROOT/etc/update-motd.d/00-ubuntui"
 
 cat > "$ROOT/etc/motd.in" <<'MOTD'
 \033[1;38;2;233;84;32m  ●\033[0m 用户 \033[1mubuntu\033[0m (sudo)   密码 \033[1m123456\033[0m   root 密码 \033[1m123456\033[0m
-\033[1;38;2;233;84;32m  ●\033[0m 图形桌面  LightDM 已启动，右上角菜单可选 LXQt / XFCE 会话，也可切换 中文 / English  \033[2m(登录 ubuntu / 密码 123456；点右侧显示器图标切到 framebuffer)\033[0m
+\033[1;38;2;233;84;32m  ●\033[0m 图形桌面  Ubuntu 标准桌面（GDM3 + GNOME 50 / Wayland），登录 ubuntu / 密码 123456  \033[2m(点右侧显示器图标切到 framebuffer)\033[0m
 \033[1;38;2;233;84;32m  ●\033[0m 中英双语  默认 zh_CN.UTF-8 中文界面；\033[1m sudo ubuntui-language zh|en \033[0m 切换并重新登录  \033[2m(Noto CJK 已内置)\033[0m
-\033[1;38;2;233;84;32m  ●\033[0m 中文输入  桌面内按 \033[1mCtrl+Space\033[0m 切换拼音 (fcitx5)；若无反应: ps | grep fcitx5
+\033[1;38;2;233;84;32m  ●\033[0m 中文输入  标准 IBus 拼音；桌面内按 \033[1mSuper+Space\033[0m 切换英文 / 中文（顶部栏也会显示输入源）
 \033[1;38;2;233;84;32m  ●\033[0m 查看设备  \033[1mvulkaninfo --summary\033[0m | \033[1meglinfo\033[0m | \033[1mes2_info\033[0m | dmesg | grep -i virtio_gpu
 \033[1;38;2;233;84;32m  ●\033[0m 屏幕 3D   \033[1msudo glmark2-es2-drm\033[0m | \033[1msudo glmark2-drm\033[0m  \033[2m(tty1 · Ctrl+C 退出)\033[0m
 MOTD
