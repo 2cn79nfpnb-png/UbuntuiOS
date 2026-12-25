@@ -85,11 +85,22 @@ for deb in "$DEBS"/*.deb; do
         ./usr/share/vulkan/icd.d/virtio_icd.json
       ;;
     *)
-      dpkg-deb -x "$deb" "$WORK/rootfs"
+      # 用 --keep-directory-symlink 保留 Ubuntu 的 merged-/usr 符号链接（/lib -> usr/lib、/bin -> usr/bin）；
+      # 否则个别含 ./lib/... 路径的 GNOME 依赖包会把 /lib 变成普通目录，导致 /lib/ld-linux-aarch64.so.1 消失、系统无法启动。
+      dpkg-deb --fsys-tarfile "$deb" | tar --keep-directory-symlink -xf - -C "$WORK/rootfs"
       ;;
   esac
 done
 rm -f "$DEBS"/*.deb
+# 兜底：若仍有包把 /lib、/bin、/sbin 落成普通目录，则合并回 /usr 并恢复符号链接。
+for d in lib bin sbin; do
+  if [ -d "$WORK/rootfs/$d" ] && [ ! -L "$WORK/rootfs/$d" ]; then
+    echo "== 修复 merged-/usr：合并 /$d 到 /usr/$d 并恢复符号链接"
+    cp -a "$WORK/rootfs/$d/." "$WORK/rootfs/usr/$d/"
+    rm -rf "$WORK/rootfs/$d"
+    ln -s "usr/$d" "$WORK/rootfs/$d"
+  fi
+done
 echo "== 刷新 guest ld.so.cache"
 ldconfig -r "$WORK/rootfs" 2>/dev/null || true
 
