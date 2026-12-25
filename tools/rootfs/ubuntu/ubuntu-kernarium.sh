@@ -130,6 +130,16 @@ for s in ModemManager.service open-vm-tools.service vgauth.service \
   ln -sf /dev/null "$ROOT/etc/systemd/system/$s"
 done
 
+echo "== GNOME 性能优化：关闭动画、屏蔽本地搜索索引与 snap 用户自启"
+mkdir -p "$ROOT/etc/systemd/user" "$ROOT/etc/xdg/autostart"
+for u in localsearch-3.service localsearch-control-3.service localsearch-writeback-3.service \
+  snapd.session-agent.service snapd.session-agent.socket; do
+  ln -sf /dev/null "$ROOT/etc/systemd/user/$u"
+done
+for d in localsearch-3.desktop snap-userd-autostart.desktop; do
+  ln -sf /dev/null "$ROOT/etc/xdg/autostart/$d"
+done
+
 echo "== 日志只写内存（volatile），减少磁盘写入与开机等待"
 mkdir -p "$ROOT/etc/systemd/journald.conf.d"
 cat > "$ROOT/etc/systemd/journald.conf.d/50-kernarium.conf" <<'JOURNAL'
@@ -320,6 +330,7 @@ cursor-theme='Yaru'
 font-name='Ubuntu Sans 11'
 document-font-name='Ubuntu Sans 11'
 monospace-font-name='Ubuntu Sans Mono 11'
+enable-animations=false
 
 [org/gnome/desktop/input-sources]
 sources=[('xkb', 'us'), ('ibus', 'libpinyin')]
