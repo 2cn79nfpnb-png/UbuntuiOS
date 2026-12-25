@@ -351,7 +351,7 @@ mkdir -p "$ROOT/var/lib/AccountsService/icons"
 
 # 用户会话同样应用 2× 缩放（与 GDM greeter 保持一致），并预置到 /etc/skel。
 mkdir -p "$ROOT/home/$U/.config" "$ROOT/etc/skel/.config"
-cat > "$ROOT/var/lib/gdm3/.config/monitors.xml" "$ROOT/home/$U/.config/monitors.xml" <<'MONITORS2'
+cat > "$ROOT/var/lib/gdm3/.config/monitors.xml" <<'MONITORS2'
 <monitors version="2">
   <configuration>
     <logicalmonitor>
@@ -371,7 +371,8 @@ cat > "$ROOT/var/lib/gdm3/.config/monitors.xml" "$ROOT/home/$U/.config/monitors.
   </configuration>
 </monitors>
 MONITORS2
-cp -f "$ROOT/home/$U/.config/monitors.xml" "$ROOT/etc/skel/.config/monitors.xml"
+cp -f "$ROOT/var/lib/gdm3/.config/monitors.xml" "$ROOT/home/$U/.config/monitors.xml"
+cp -f "$ROOT/var/lib/gdm3/.config/monitors.xml" "$ROOT/etc/skel/.config/monitors.xml"
 chown -R "$UBUNTU_UID_GID" "$ROOT/home/$U/.config"
 chown "$GDM_UID_GID" "$ROOT/var/lib/gdm3/.config/monitors.xml"
 chmod 644 "$ROOT/home/$U/.config/monitors.xml" "$ROOT/var/lib/gdm3/.config/monitors.xml" "$ROOT/etc/skel/.config/monitors.xml"
