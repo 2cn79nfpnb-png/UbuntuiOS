@@ -81,8 +81,17 @@ struct EmulatorSettingsView: View {
                 .listSectionSpacing(12)
 
                 Section {
-                    Toggle("Retina mode", isOn: $configuration.retinaMode)
+                    Toggle("Retina mode (1.5x, GPU-friendly)", isOn: $configuration.retinaMode)
                         .accessibilityIdentifier("retinaModeToggle")
+
+                    Text(
+                        "Renders the guest at 1.5x instead of the display's " +
+                            "native 3x and lets the display scale it up. " +
+                            "Uses about a quarter of the virtual GPU work " +
+                            "and keeps the same Ubuntu desktop layout."
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
 
                     Toggle(
                         "Automatically resize guest display",

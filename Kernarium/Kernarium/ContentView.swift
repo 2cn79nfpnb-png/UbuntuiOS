@@ -963,8 +963,13 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// runs; the unit tests' launchers have none.
     private let space: (() -> GuestSpacePause)?
 
-    /// Kernarium's one switch: native, or one guest pixel to a point.
-    var displayScale: GuestDisplayScale { configuration.retinaMode ? .native : .points }
+    /// Retina mode renders at 1.5 guest pixels per point instead of the
+    /// screen's native 3x. On an iPhone 16 Pro that is 603x1311 instead of
+    /// 1206x2622: the Ubuntu desktop keeps the same logical layout under a
+    /// 1x GNOME scale, while the virtual GPU composites a quarter of the
+    /// pixels. The remaining screen pixels come from the display's scanout
+    /// scaling, so the UI still fills the panel.
+    var displayScale: GuestDisplayScale { configuration.retinaMode ? .factor(1.5) : .points }
 
     /// The unit tests make launchers of their own.
     init(

@@ -229,7 +229,8 @@ disable-user-list=false
 GDM_DCONF
 chmod 644 "$ROOT/usr/share/gdm/dconf/99-ubuntui"
 
-# iPhone 原生 1206×2622 屏幕约 480 PPI；GNOME Wayland 用 2× 整数缩放（横屏 1311×603、竖屏 603×1311 逻辑像素）。
+# 客户机渲染 603×1311（App Retina mode = 1.5×），GNOME 用 1× 缩放：逻辑分辨率仍是 603×1311，
+# 但虚拟 GPU 每帧只合成约 79 万像素而不是 316 万像素，随后由显示扫描输出放大 2× 铺满屏幕。
 # 不写死 mode，旋转屏幕后仍只对 Virtual-1 应用比例；EDID 厂商为 UML、产品 0x0001。
 cat > "$ROOT/var/lib/gdm3/.config/monitors.xml" <<'MONITORS'
 <monitors version="2">
@@ -237,7 +238,7 @@ cat > "$ROOT/var/lib/gdm3/.config/monitors.xml" <<'MONITORS'
     <logicalmonitor>
       <x>0</x>
       <y>0</y>
-      <scale>2</scale>
+      <scale>1</scale>
       <primary>yes</primary>
       <monitor>
         <monitorspec>
@@ -322,7 +323,7 @@ system-db:local
 DPROFILE
 cat > "$ROOT/etc/dconf/db/local.d/00-ubuntui" <<'DCONF'
 [org/gnome/desktop/interface]
-scaling-factor=uint32 2
+scaling-factor=uint32 1
 text-scaling-factor=1.25
 gtk-theme='Yaru'
 icon-theme='Yaru'
@@ -368,7 +369,7 @@ cat > "$ROOT/var/lib/gdm3/.config/monitors.xml" <<'MONITORS2'
     <logicalmonitor>
       <x>0</x>
       <y>0</y>
-      <scale>2</scale>
+      <scale>1</scale>
       <primary>yes</primary>
       <monitor>
         <monitorspec>

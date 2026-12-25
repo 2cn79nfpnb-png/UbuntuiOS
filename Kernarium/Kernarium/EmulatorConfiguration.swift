@@ -105,7 +105,7 @@ struct EmulatorConfiguration: Equatable {
     }
     static let defaultOverlaySizeGiB = 8
     static let defaultAndroidDiskSizeGiB = 8
-    static let defaultRetinaMode = false
+    static let defaultRetinaMode = true
     static let defaultAutoResizeGuest = true
     static let defaultAndroidBootMode = AndroidBootMode.automatic
 
