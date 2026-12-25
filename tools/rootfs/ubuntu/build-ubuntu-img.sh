@@ -33,6 +33,15 @@ tar -xpf "$ROOTFS_TAR" -C "$WORK/rootfs" \
   --exclude='dev/*' --exclude='./dev/*'
 # 容器里无法还原设备节点；UML 首启由 devtmpfs 重建，保留空目录即可
 
+# 最新 26.04 云镜像 rootfs 的 /lib 是普通目录而非 -> usr/lib 的符号链接，
+# 且 tar 包内没有 /lib/ld-linux-aarch64.so.1；补齐它，否则 chroot 与真机都无法执行任何动态链接程序。
+for ld in lib/ld-linux-aarch64.so.1 lib64/ld-linux-aarch64.so.1; do
+  if [ ! -e "$WORK/rootfs/$ld" ]; then
+    mkdir -p "$(dirname "$WORK/rootfs/$ld")"
+    ln -s ../usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 "$WORK/rootfs/$ld"
+    echo "== 补齐动态加载器符号链接: /$ld"
+  fi
+done
 
 echo "== 安装 guest 3D 驱动（Mesa virtio-gpu / virgl / Venus）、Ubuntu 标准 GNOME 桌面与中英双语环境"
 APT_OPTS=(
