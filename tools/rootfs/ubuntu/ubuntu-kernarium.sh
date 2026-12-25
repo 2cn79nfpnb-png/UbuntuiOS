@@ -323,7 +323,7 @@ monospace-font-name='Ubuntu Sans Mono 11'
 
 [org/gnome/desktop/input-sources]
 sources=[('xkb', 'us'), ('ibus', 'libpinyin')]
-xkb-options=[]
+xkb-options=@as []
 per-window=false
 
 [org/gnome/desktop/session]
