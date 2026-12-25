@@ -90,7 +90,11 @@ bash "$(dirname "$0")/ubuntu-kernarium.sh" "$WORK/rootfs"
 echo "== 刷新 guest 桌面缓存（GSettings / GIO / gdk-pixbuf / GTK 输入法 / 图标）"
 if [ "$(uname -m)" = "aarch64" ] && [ "$(id -u)" = "0" ]; then
   echo "-- 诊断: $(readlink -f "$WORK/rootfs/usr/bin/glib-compile-schemas")"
-  ls -l "$WORK/rootfs/usr/bin/glib-compile-schemas" "$WORK/rootfs/lib/ld-linux-aarch64.so.1" "$WORK/rootfs/usr/bin/dconf" 2>&1 || true
+  ls -ld "$WORK/rootfs/lib" "$WORK/rootfs/usr/lib" 2>&1 || true
+  for p in /lib/ld-linux-aarch64.so.1 /usr/lib/ld-linux-aarch64.so.1 /usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 /usr/lib/aarch64-linux-gnu/glib-2.0/glib-compile-schemas /usr/bin/dconf /bin/true; do
+    if [ -e "$WORK/rootfs$p" ] || [ -L "$WORK/rootfs$p" ]; then echo "存在: $p -> $(readlink "$WORK/rootfs$p" 2>/dev/null || echo regular)"; else echo "缺失: $p"; fi
+  done
+  chroot "$WORK/rootfs" /bin/true && echo "-- 诊断: chroot /bin/true 正常" || echo "-- 诊断: chroot /bin/true 失败" >&2
   if ! chroot "$WORK/rootfs" /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas; then
     echo "警告: 容器内 glib-compile-schemas 失败，改用宿主工具编译 schema" >&2
     if command -v glib-compile-schemas >/dev/null 2>&1; then
@@ -101,7 +105,7 @@ if [ "$(uname -m)" = "aarch64" ] && [ "$(id -u)" = "0" ]; then
   fi
   if [ -x "$WORK/rootfs/usr/sbin/locale-gen" ]; then
     echo "== 生成中英文 locale（en_US.UTF-8 / zh_CN.UTF-8）"
-    chroot "$WORK/rootfs" /usr/sbin/locale-gen
+    chroot "$WORK/rootfs" /usr/sbin/locale-gen || echo "警告: locale-gen 失败，保留镜像自带 locale" >&2
   fi
   if [ -d "$WORK/rootfs/usr/lib/aarch64-linux-gnu/gio/modules" ]; then
     chroot "$WORK/rootfs" /usr/lib/aarch64-linux-gnu/glib-2.0/gio-querymodules /usr/lib/aarch64-linux-gnu/gio/modules
