@@ -299,17 +299,53 @@ Section "ServerFlags"
 EndSection
 XORG
 
-# iPhone 原生物理分辨率很高，给 LXQt/Qt 和 XFCE/GTK 统一做 2x 缩放。
+# iPhone 原生物理分辨率很高（约 460 PPI），Xorg 会把这个 PPI 当成 DPI。
+# 若不固定 Xft.dpi，Qt/GTK 会先按 400+ DPI 放大字体，再叠加 QT_SCALE_FACTOR，
+# 导致 LXQt 菜单字体暴涨、右侧“喜爱/全部应用”被裁切。
+# 这里固定 Xft.dpi=96，再用整数 3× 缩放：1206×2622 → 402×874 逻辑像素
+# （等同 iPhone 的 @3x 点尺寸），图标、面板与菜单都能完整落在屏幕内。
+mkdir -p "$ROOT/etc/X11/Xresources"
+cat > "$ROOT/etc/X11/Xresources/99ubuntui-dpi" <<'DPI'
+Xft.dpi: 96
+Xcursor.size: 48
+DPI
+chmod 644 "$ROOT/etc/X11/Xresources/99ubuntui-dpi"
+
 cat > "$ROOT/etc/X11/Xsession.d/99ubuntui-scale" <<'SCALE'
-export GDK_SCALE=2
-export QT_SCALE_FACTOR=2
+if [ -r "$HOME/.config/ubuntui-scale" ]; then
+  . "$HOME/.config/ubuntui-scale"
+fi
+case "${UBUNTUI_SCALE:-3}" in
+  1|2|3|4) ;;
+  *) UBUNTUI_SCALE=3 ;;
+esac
+export QT_SCALE_FACTOR="$UBUNTUI_SCALE"
 export QT_AUTO_SCREEN_SCALE_FACTOR=0
+export QT_FONT_DPI=96
+export GDK_SCALE="$UBUNTUI_SCALE"
+export GDK_DPI_SCALE=1
 export XMODIFIERS=@im=fcitx
 export GTK_IM_MODULE=fcitx
 export QT_IM_MODULE=fcitx
 export SDL_IM_MODULE=fcitx
 SCALE
 chmod 644 "$ROOT/etc/X11/Xsession.d/99ubuntui-scale"
+
+# 运行中可选缩放：ubuntui-scale 2|3|4（写用户配置，注销重登生效）。
+cat > "$ROOT/usr/local/bin/ubuntui-scale" <<'SCALECMD'
+#!/bin/sh
+case "$1" in
+  1|2|3|4) ;;
+  *)
+    echo "用法: ubuntui-scale 1|2|3|4（默认 3；请用 ubuntu 用户执行，不要加 sudo）" >&2
+    exit 1
+    ;;
+esac
+mkdir -p "$HOME/.config"
+printf 'UBUNTUI_SCALE=%s\n' "$1" > "$HOME/.config/ubuntui-scale"
+echo "已设置界面缩放为 ${1}×；注销并重新登录 LXQt / XFCE 后生效。"
+SCALECMD
+chmod 755 "$ROOT/usr/local/bin/ubuntui-scale"
 
 echo "== 中英双语支持：locale / 字体 / fcitx5 拼音输入法 / 语言切换"
 # 生成 en_US.UTF-8 与 zh_CN.UTF-8（真正的 localedef 由 build-ubuntu-img.sh 在 arm64 chroot 里执行）
@@ -417,11 +453,14 @@ style=Fusion
 LXQT_MAIN
 
 cat > "$ROOT/etc/xdg/lxqt/panel.conf" <<'LXQT_PANEL'
+[General]
 panels=panel1
 
 [panel1]
-plugins=fancymenu,taskbar,statusnotifier,worldclock,showdesktop
+plugins=fancymenu,taskbar,statusnotifier,worldclock
 position=Bottom
+height=34
+iconSize=20
 desktop=0
 
 [fancymenu]
@@ -433,7 +472,7 @@ autoSelDelay=150
 
 [taskbar]
 type=taskbar
-buttonWidth=160
+buttonWidth=64
 closeOnMiddleClick=true
 groupingEnabled=false
 
@@ -443,10 +482,6 @@ type=statusnotifier
 
 [worldclock]
 type=worldclock
-
-[showdesktop]
-alignment=Right
-type=showdesktop
 LXQT_PANEL
 chmod 644 "$ROOT/etc/xdg/lxqt/session.conf" "$ROOT/etc/xdg/lxqt/lxqt.conf" "$ROOT/etc/xdg/lxqt/panel.conf"
 

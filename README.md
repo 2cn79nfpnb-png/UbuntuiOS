@@ -32,7 +32,7 @@
 
 UbuntuiOS is a fork of [Kernarium](https://github.com/imxieyi/Kernarium) that bundles a ready-to-boot **Ubuntu 26.04.1 LTS (Resolute Raccoon, arm64)** ext4 image inside an iOS app. No jailbreak, no computer, no SSH client required: install the IPA, launch the app, and you are looking at a real Linux desktop on your iPhone or iPad.
 
-- 🖥️ **Two desktops, one login** — LightDM GTK Greeter lets you pick **LXQt** or **XFCE** at login (LXQt is the default), with 2× HiDPI scaling ready for a phone screen.
+- 🖥️ **Two desktops, one login** — LightDM GTK Greeter lets you pick **LXQt** or **XFCE** at login (LXQt is the default), with Xft.dpi pinned to 96 and clean 3× scaling (402×874 logical pixels, like an iPhone @3x grid).
 - 🌏 **Chinese / English, first-class** — `zh_CN.UTF-8` is the default locale with `en_US.UTF-8` also generated; Noto CJK fonts, LXQt / XFCE / LightDM Chinese translations, and **fcitx5 + Pinyin** are preinstalled. Switch language at the login screen or with one command.
 - 🚀 **Real 3D acceleration** — Bundled Mesa 26.2 Virtio-GPU userspace drivers: virgl for OpenGL 4.6 / GLES 3.2 and Venus for Vulkan 1.4, bridged through Zink and KosmicKrisp to Metal.
 - ⚡ **StikDebug JIT** — A JIT handshake with StikDebug prepares executable memory and launches the guest on the JIT engine instead of the slow interpreter.
@@ -55,7 +55,7 @@ UbuntuiOS is a fork of [Kernarium](https://github.com/imxieyi/Kernarium) that bu
 
 ### What's new: desktop + bilingual edition
 
-- **Dual desktop**: `lxqt-core`, `openbox`, `xfce4`, `lightdm`, `lightdm-gtk-greeter`, Xorg and 2× scaling are installed and configured.
+- **Dual desktop**: `lxqt-core`, `openbox`, `xfce4`, `lightdm`, `lightdm-gtk-greeter`, Xorg and 3× phone scaling (Xft.dpi=96) are installed and configured.
 - **Bilingual by default**: `LANG=zh_CN.UTF-8`, `LANGUAGE=zh_CN:en_US`; `en_US.UTF-8` and `zh_CN.UTF-8` locales; Noto Sans / Serif CJK + Noto Color Emoji.
 - **Chinese input ready**: fcitx5 autostarts in LXQt / XFCE; press **Ctrl+Space** to toggle Pinyin. GTK3 immodule cache and the Qt6 platform-input plugin are generated during the image build.
 - **Language switching**: pick 中文 / English from the LightDM language menu, or run `sudo ubuntui-language zh` / `sudo ubuntui-language en` and log out / back in.
@@ -68,7 +68,7 @@ UbuntuiOS is a fork of [Kernarium](https://github.com/imxieyi/Kernarium) that bu
 2. **First launch**: the app copies the bundled Ubuntu image to its Documents folder (~3.1 GB). Give it a moment.
 3. The app opens on the **real serial console log** (ttyS0). Tap the **display / terminal** floating button to switch to the **framebuffer** — that is where the graphical LightDM login screen appears. The keyboard button toggles the soft keyboard.
 4. **At LightDM**: select user `ubuntu` and enter password `123456`. In the top bar, use the **language** indicator for 中文 / English and the **session** indicator to choose **LXQt** or **XFCE** (default: LXQt).
-5. **On the desktop**: layout is scaled 2× for phone screens; rotate to **landscape** for a roomier view. Press **Ctrl+Space** to switch between English keyboard and Chinese Pinyin input. LXQt starts with Openbox and a compact phone panel preconfigured — no first-run window-manager wizard.
+5. **On the desktop**: layout is scaled 3× for phone screens and fits both orientations; rotate to **landscape** for a roomier view. If icons feel too large or small, run `ubuntui-scale 2|3|4` in a terminal and log out/in. Press **Ctrl+Space** to switch between English keyboard and Chinese Pinyin input. LXQt starts with Openbox and a compact phone panel preconfigured — no first-run window-manager wizard.
 6. **Network**: systemd-networkd + netplan DHCP over slirp; `ip a` should show an address around `10.0.2.15`. External network access works out of the box.
 
 You can also sign in directly on the serial console (ttyS0) with `ubuntu` / `123456` or `root` / `123456`.
@@ -192,7 +192,7 @@ docs/                      Architecture and graphics docs + UBUNTUIOS.md
 
 UbuntuiOS 基于 [Kernarium](https://github.com/imxieyi/Kernarium) 运行时改造，把一个可以直接启动的 **Ubuntu 26.04.1 LTS（Resolute Raccoon，arm64）** ext4 镜像内嵌进 iOS App。**无需越狱、无需电脑、无需 SSH 客户端**：装上 IPA，打开 App，就能在 iPhone / iPad 上看到真正的 Linux 桌面。
 
-- 🖥️ **双桌面，登录时任选**：LightDM GTK Greeter 提供 **LXQt** 与 **XFCE** 两个会话（默认 LXQt），并预置 2× HiDPI 缩放，适配手机高分屏。
+- 🖥️ **双桌面，登录时任选**：LightDM GTK Greeter 提供 **LXQt** 与 **XFCE** 两个会话（默认 LXQt），固定 `Xft.dpi=96` 并预置 3× 缩放（逻辑分辨率约 402×874，等同 iPhone @3x 点阵），适配手机高分屏。
 - 🌏 **中英双语一等公民**：默认 `zh_CN.UTF-8`，同时生成 `en_US.UTF-8`；内置 Noto CJK 中文字体、LXQt / XFCE / LightDM 中文翻译，以及 **fcitx5 + 拼音输入法**。登录界面可切语言，终端也能一键切换。
 - 🚀 **真 3D 加速**：内嵌 Mesa 26.2 Virtio-GPU 用户态驱动——virgl 提供 OpenGL 4.6 / GLES 3.2，Venus 提供 Vulkan 1.4，经 Zink 与 KosmicKrisp 转译到 Metal。
 - ⚡ **StikDebug JIT**：通过 StikDebug 调试握手准备可执行内存，让 guest 运行在 JIT 引擎上，而不是慢速解释器。
@@ -215,7 +215,7 @@ UbuntuiOS 基于 [Kernarium](https://github.com/imxieyi/Kernarium) 运行时改�
 
 ### 新特性：双桌面 + 中英双语版
 
-- **双桌面**：安装并配置 `lxqt-core`、`openbox`、`xfce4`、`lightdm`、`lightdm-gtk-greeter`、Xorg 与 2× 缩放。
+- **双桌面**：安装并配置 `lxqt-core`、`openbox`、`xfce4`、`lightdm`、`lightdm-gtk-greeter`、Xorg 与 3× 手机缩放（Xft.dpi=96）。
 - **默认中英双语**：`LANG=zh_CN.UTF-8`、`LANGUAGE=zh_CN:en_US`；已生成 `en_US.UTF-8` 与 `zh_CN.UTF-8` locale；内置 Noto Sans / Serif CJK 与 Noto Color Emoji。
 - **中文输入开箱可用**：fcitx5 在 LXQt / XFCE 中自动启动，按 **Ctrl+Space** 切换拼音；构建时已刷新 GTK3 immodule 缓存并安装 Qt6 平台输入插件。
 - **语言切换**：LightDM 顶部语言菜单选择 中文 / English；或命令行执行 `sudo ubuntui-language zh` / `sudo ubuntui-language en`，注销重新登录后生效。
@@ -228,7 +228,7 @@ UbuntuiOS 基于 [Kernarium](https://github.com/imxieyi/Kernarium) 运行时改�
 2. **首次启动**：App 会把内置 Ubuntu 镜像复制到 Documents（约 3.1 GB），稍等片刻。
 3. App 默认显示**真实串口启动日志**（ttyS0）。点右侧的**显示器 / 终端**悬浮按钮切到 **framebuffer**，就能看到图形化 LightDM 登录界面；键盘按钮用于呼出 / 收起软键盘。
 4. **LightDM 登录**：选择用户 `ubuntu`，输入密码 `123456`。顶部栏的**语言**菜单可切换 中文 / English，**会话**菜单可选 **LXQt** 或 **XFCE**（默认 LXQt）。
-5. **进入桌面**：界面已按 2× 缩放适配手机屏幕，**横屏**视野更宽敞；按 **Ctrl+Space** 在英文键盘与中文拼音之间切换。LXQt 已预置 Openbox 与手机紧凑面板，不会再弹首次窗口管理器向导。
+5. **进入桌面**：界面已固定 `Xft.dpi=96` 并按 3× 缩放，菜单、面板与图标完整落在屏幕内，竖屏 / **横屏**都能用（横屏视野更宽敞）；如觉得图标过大或过小，终端执行 `ubuntui-scale 2|3|4` 后注销重登；按 **Ctrl+Space** 在英文键盘与中文拼音之间切换。LXQt 已预置 Openbox 与手机紧凑面板，不会再弹首次窗口管理器向导。
 6. **网络**：systemd-networkd + netplan 通过 slirp 自动 DHCP；`ip a` 应能看到 `10.0.2.15` 左右的地址，外部网络开箱可用。
 
 也可以直接在串口控制台（ttyS0）用 `ubuntu` / `123456` 或 `root` / `123456` 登录。
@@ -355,7 +355,7 @@ docs/                      架构 / 图形文档 + UBUNTUIOS.md
 
 UbuntuiOS は [Kernarium](https://github.com/imxieyi/Kernarium) をベースに改造した iOS アプリです。**Ubuntu 26.04.1 LTS（Resolute Raccoon, arm64）** の ext4 イメージをアプリに内蔵し、脱獄なし・PC なしで本物の Linux デスクトップを iPhone / iPad で動かせます。
 
-- 🖥️ **2 つのデスクトップ**：LightDM のログイン画面で **LXQt** または **XFCE** を選択（既定は LXQt）。2× HiDPI スケーリング対応。
+- 🖥️ **2 つのデスクトップ**：LightDM のログイン画面で **LXQt** または **XFCE** を選択（既定は LXQt）。Xft.dpi=96 固定＋3× スケーリング対応。
 - 🌏 **中国語 / 英語のバイリンガル**：既定は `zh_CN.UTF-8`、`en_US.UTF-8` も生成。Noto CJK フォント、LXQt / XFCE / LightDM の中国語翻訳、**fcitx5 + 拼音入力**を内蔵。ログイン画面の言語メニューまたは `sudo ubuntui-language zh|en` で切替。
 - 🚀 **本物の 3D 加速**：Mesa 26.2 Virtio-GPU ユーザードライバ（virgl: OpenGL 4.6 / GLES 3.2、Venus: Vulkan 1.4）を同梱。Zink + KosmicKrisp 経由で Metal へ。
 - ⚡ **StikDebug JIT**：StikDebug と連携して実行可能メモリを準備し、JIT エンジンで guest を起動。
@@ -411,7 +411,7 @@ UbuntuiOS は [Kernarium](https://github.com/imxieyi/Kernarium) をベースに�
 
 UbuntuiOS는 [Kernarium](https://github.com/imxieyi/Kernarium)을 기반으로 한 iOS 포트입니다. **Ubuntu 26.04.1 LTS(Resolute Raccoon, arm64)** ext4 이미지를 앱에 내장해, 탈옥이나 PC 없이도 iPhone / iPad에서 진짜 Linux 데스크톱을 사용할 수 있습니다.
 
-- 🖥️ **듀얼 데스크톱** — LightDM 로그인 화면에서 **LXQt**(기본) 또는 **XFCE** 선택, 2× HiDPI 스케일링 지원.
+- 🖥️ **듀얼 데스크톱** — LightDM 로그인 화면에서 **LXQt**(기본) 또는 **XFCE** 선택, Xft.dpi=96 고정 + 3× 스케일링 지원.
 - 🌏 **중국어 / 영어 지원** — 기본 로케일 `zh_CN.UTF-8`, `en_US.UTF-8`도 생성. Noto CJK 글꼴, LXQt / XFCE / LightDM 중국어 번역, **fcitx5 + 병음 입력기** 내장. 로그인 화면 언어 메뉴 또는 `sudo ubuntui-language zh|en`으로 전환.
 - 🚀 **진짜 3D 가속** — Mesa 26.2 Virtio-GPU 사용자 드라이버(virgl: OpenGL 4.6 / GLES 3.2, Venus: Vulkan 1.4)를 내장하고 Zink + KosmicKrisp를 거쳐 Metal로 변환.
 - ⚡ **StikDebug JIT** — StikDebug 핸드셰이크로 실행 가능 메모리를 준비해 JIT 엔진으로 guest를 실행.
