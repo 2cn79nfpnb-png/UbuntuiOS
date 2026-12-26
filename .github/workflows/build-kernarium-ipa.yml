@@ -12,6 +12,7 @@ env:
   HOMEBREW_NO_ENV_HINTS: "1"
 jobs:
   boot-base:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 350
     steps:
@@ -35,6 +36,7 @@ jobs:
           path: .build/base-release/release/uml-boot-base-aarch64.cpio.gz
 
   ubuntu-rootfs:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 350
     steps:
@@ -56,119 +58,51 @@ jobs:
           path: .build/ubuntu-rootfs/*.ext4
 
   ipa:
-    needs: [boot-base, ubuntu-rootfs]
     runs-on: macos-26
-    timeout-minutes: 350
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: |
-            external/sources
-            .build/dependency-cache
-            .build/kernel-cache
-          key: deps-sources-${{ github.sha }}
-          restore-keys: |
-            deps-sources-
       - name: Place bundled Ubuntu image into app resources
         uses: actions/download-artifact@v4
         with:
           name: ubuntu-rootfs-img
           path: Kernarium/Kernarium
-      - name: Download boot base
-        uses: actions/download-artifact@v4
-        with:
-          name: boot-base-aarch64
-          path: .build/rootfs/starter-20260928-boot-base-r1
-      - name: Sync boot base descriptor
+          run-id: 51816124398
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Reuse runtime frameworks from last built IPA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ARCH=.build/rootfs/starter-20260928-boot-base-r1/uml-boot-base-aarch64.cpio.gz
-          python3 tools/rootfs/starter/sync-boot-base-descriptor.py \
-            --archive "$ARCH" \
-            --descriptor tools/rootfs/boot-ramdisk/accepted-aarch64.env
-          python3 tools/rootfs/boot-ramdisk/verify_base.py \
-            --descriptor tools/rootfs/boot-ramdisk/accepted-aarch64.env \
-            --archive "$ARCH"
+          set -euo pipefail
+          curl -sSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/17859962156/zip" -o base-ipa.zip
+          unzip -q base-ipa.zip -d base-ipa
+          unzip -q base-ipa/Kernarium-unsigned.ipa 'Payload/Kernarium.app/Frameworks/*' -d base-app
+          for name in MesaEGL MesaGallium KRuntime_6_18_4K KRuntime_Android_6_18_4K KosmicKrisp; do
+            fw="base-app/Payload/Kernarium.app/Frameworks/$name.framework"
+            test -f "$fw/$name"
+            x=".build/kernarium-xcframeworks/$name.xcframework"
+            mkdir -p "$x/ios-arm64"
+            cp -R "$fw" "$x/ios-arm64/$name.framework"
+            cat > "$x/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>AvailableLibraries</key><array><dict>
+              <key>LibraryIdentifier</key><string>ios-arm64</string>
+              <key>LibraryPath</key><string>$name.framework</string>
+              <key>SupportedArchitectures</key><array><string>arm64</string></array>
+              <key>SupportedPlatform</key><string>ios</string>
+            </dict></array>
+            <key>CFBundlePackageType</key><string>XFWK</string>
+            <key>XCFrameworkFormatVersion</key><string>1.0</string>
+          </dict></plist>
+          PLIST
+          done
       - name: Toolchain
         run: |
           xcodebuild -version
           sw_vers
-          command -v cmake && cmake --version | head -1
-          command -v ninja && ninja --version
-          [ -x "$HOME/.venv/bin/meson" ] || python3 -m venv "$HOME/.venv"
-          "$HOME/.venv/bin/python" -m pip install --force-reinstall meson mako packaging pyyaml
-          python3 -m pip install --break-system-packages --user mako packaging pyyaml
-          echo "$HOME/.venv/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.venv/bin:$PATH"
-          command -v aclocal || brew install automake
-          command -v libtoolize || brew install libtool
-          command -v gmake || brew install make
-          command -v ld.lld || brew install llvm lld
-          echo "$(brew --prefix)/opt/llvm/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
-          meson --version; gmake --version | head -1
-      - name: Prepare sources
-        run: |
-          prepare() {
-            local product="$1"
-            for attempt in 1 2 3 4 5; do
-              if dependencies/prepare.sh --product "$product"; then return 0; fi
-              echo "retry $product attempt $attempt"; sleep 10
-            done
-            return 1
-          }
-          prepare macos
-          prepare apple-gpu-vulkan-experiment
-          prepare ios-network
-          prepare kernel-host-tools
-          dependencies/prepare.sh --archive-manifest dependencies/kernel-host-tools/archives.tsv
-      - name: Kernel host tools
-        run: dependencies/build-kernel-host-tools.sh --jobs $JOBS
-      - name: Prepare kernel source
-        run: |
-          mkdir -p .build/kernel-vol
-          hdiutil create -size 4g -fs 'Case-sensitive APFS' -volname kern-src .build/kernel-src.dmg
-          hdiutil attach .build/kernel-src.dmg -mountpoint "$PWD/.build/kernel-vol"
-          printf 'UML_KERNEL_SOURCE_DIR=%s/.build/kernel-vol/linux\n' "$PWD" > kernel/mainline-6.18/source-location.conf
-          kernel/mainline-6.18/scripts/prepare-source.sh --slice arm64 \
-            --cache "$PWD/.build/kernel-vol/cache"
-      - name: Build Linux kernel artifact
-        env:
-          UML_KERNEL_CC: clang
-          UML_KERNEL_HOST_CC: clang
-          UML_KERNEL_LD: ld.lld
-        run: |
-          SRC=$(kernel/mainline-6.18/scripts/source-location.sh --require-source)
-          kernel/mainline-6.18/build/build-kernel.sh --build "$PWD/.build/kernel/build-linux" --slice arm64 --product linux --jobs $JOBS
-          OBJCOPY=/opt/homebrew/opt/llvm/bin/llvm-objcopy
-          python3 kernel/mainline-6.18/build/publish-artifact.py --source "$SRC" --build "$PWD/.build/kernel/build-linux" --slice arm64 --product linux --output-root "$PWD/.build/kernel/artifacts" --release-id order3-fix-a1 --objcopy "$OBJCOPY"
-          python3 kernel/mainline-6.18/build/sync-accepted-descriptor.py --bundle-dir "$PWD/.build/kernel/artifacts/mainline-6.18-arm64-4k-order3-fix-a1" --descriptor kernel/mainline-6.18/artifacts/accepted-4k.env
-      - name: Build Android kernel artifact
-        env:
-          UML_KERNEL_CC: clang
-          UML_KERNEL_HOST_CC: clang
-          UML_KERNEL_LD: ld.lld
-        run: |
-          SRC=$(kernel/mainline-6.18/scripts/source-location.sh --require-source)
-          kernel/mainline-6.18/build/build-kernel.sh --build "$PWD/.build/kernel/build-android" --slice arm64 --product android --jobs $JOBS
-          OBJCOPY=/opt/homebrew/opt/llvm/bin/llvm-objcopy
-          python3 kernel/mainline-6.18/build/publish-artifact.py --source "$SRC" --build "$PWD/.build/kernel/build-android" --slice arm64 --product android --output-root "$PWD/.build/kernel/artifacts" --release-id order3-fix-d1 --objcopy "$OBJCOPY"
-          python3 kernel/mainline-6.18/build/sync-accepted-descriptor.py --bundle-dir "$PWD/.build/kernel/artifacts/android-6.18-arm64-4k-order3-fix-d1" --descriptor kernel/mainline-6.18/artifacts/accepted-android-4k.env
-      - name: iOS network prefix
-        run: dependencies/build-ios-network.sh --platform ios --prefix .build/dependencies/ios-device-arm64/network --jobs $JOBS
-      - name: Apple GPU prefix (device)
-        run: dependencies/build-apple-gpu.sh --platform ios --prefix .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 --jobs $JOBS
-      - name: Configure Linux runtime
-        run: cmake --preset kernarium-ios-device
-      - name: Build Linux runtime
-        run: cmake --build --preset kernarium-ios-device -j $JOBS
-      - name: Configure Android runtime
-        run: cmake --preset kernarium-ios-device-android
-      - name: Build Android runtime
-        run: cmake --build --preset kernarium-ios-device-android -j $JOBS
-      - name: Package frameworks
-        run: sh Kernarium/scripts/package-ios-frameworks.sh --sdk device
       - name: Build app
         run: |
           xcodebuild -project Kernarium/Kernarium.xcodeproj -scheme Kernarium \
