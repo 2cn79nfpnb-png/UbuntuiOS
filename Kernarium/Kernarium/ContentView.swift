@@ -963,13 +963,13 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// runs; the unit tests' launchers have none.
     private let space: (() -> GuestSpacePause)?
 
-    /// Retina mode renders at 1.5 guest pixels per point instead of the
-    /// screen's native 3x. On an iPhone 16 Pro that is 603x1311 instead of
-    /// 1206x2622: the Ubuntu desktop keeps the same logical layout under a
-    /// 1x GNOME scale, while the virtual GPU composites a quarter of the
-    /// pixels. The remaining screen pixels come from the display's scanout
-    /// scaling, so the UI still fills the panel.
-    var displayScale: GuestDisplayScale { configuration.retinaMode ? .factor(1.5) : .points }
+    /// Retina mode renders at 2 guest pixels per point instead of the
+    /// screen's native 3x. On an iPhone 16 Pro that is 804x1556 instead of
+    /// 1206x2334: the guest gets an even, 800-pixel-wide desktop that stays
+    /// above GNOME Shell's minimum mode width, while the virtual GPU
+    /// composites about 44% of the pixels. The remaining screen pixels come
+    /// from the display's scanout scaling, so the UI still fills the panel.
+    var displayScale: GuestDisplayScale { configuration.retinaMode ? .factor(2) : .points }
 
     /// The unit tests make launchers of their own.
     init(

@@ -229,8 +229,8 @@ disable-user-list=false
 GDM_DCONF
 chmod 644 "$ROOT/usr/share/gdm/dconf/99-ubuntui"
 
-# 客户机渲染 603×1311（App Retina mode = 1.5×），GNOME 用 1× 缩放：逻辑分辨率仍是 603×1311，
-# 但虚拟 GPU 每帧只合成约 79 万像素而不是 316 万像素，随后由显示扫描输出放大 2× 铺满屏幕。
+# 客户机渲染 804×1556（App Retina mode = 2×），GNOME 用 1× 缩放：避免 603 奇数宽和
+# 低于 GNOME 最小宽度的问题；虚拟 GPU 每帧合成约 125 万像素而不是 281 万像素，随后由显示放大铺满。
 # 不写死 mode，旋转屏幕后仍只对 Virtual-1 应用比例；EDID 厂商为 UML、产品 0x0001。
 cat > "$ROOT/var/lib/gdm3/.config/monitors.xml" <<'MONITORS'
 <monitors version="2">
