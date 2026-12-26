@@ -63,3 +63,10 @@ CMakeUserPresets.json
 # developer-owned migration input and must not be deleted or committed.
 /kernel/source-location.conf
 /kernel/mainline-6.18/source-location.conf
+
+# xtool local build products and generated staging copies
+/xtool/
+/tools/xtool/Sources/
+/tools/xtool/Vendor/
+/dist/
+/.bsp/

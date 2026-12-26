@@ -1,0 +1,6 @@
+version: 1
+bundleID: com.imxieyi.Kernarium
+product: Kernarium
+infoPath: tools/xtool/Info.plist
+entitlementsPath: Kernarium/Kernarium/Kernarium.entitlements
+skipLSP: true
