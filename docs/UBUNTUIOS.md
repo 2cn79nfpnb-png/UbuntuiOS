@@ -120,10 +120,23 @@ cat /etc/systemd/system/ModemManager.service   # -> /dev/null（已屏蔽）
 
 ## 5. 构建产物
 
+### 当前公开 Release（build 4，GNOME 50 修复完整版）
+
+| 文件 | 内容 |
+|---|---|
+| `UbuntuiOS-1.0.2-build4-gnome-fix.ipa` | 完整安装包，1,097,968,066 字节（约 1.02 GiB），sha256 `b6f420d5051881e09d511ee21f8fc782b9dee17ebb0e5e63bc4e6441695e0fdf` |
+| 内置 rootfs | `ubuntu-26.04.1-arm64-kernarium.ext4`，3,529,502,720 字节，sha256 `b74d7657b9b7762187e3ecb22bc7a0b82f9c02586b22059a6e46533d2619ce0b` |
+| App 版本 | 1.0.2（`CFBundleVersion` 4，bundle id `com.imxieyi.Kernarium`）；首启检测到旧 `1.0.2-3` rootfs 后会自动替换 |
+| 下载页 | <https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.2-build4-gnome-fix> |
+
+build 4 的 rootfs 修复包括：补齐 GDM 的 `gdm-theme.gresource` / `gdm-icons.gresource` alternatives 链接，删除缺少 `<mode>` 的无效 `monitors.xml`，为 GDM greeter 补 `scaling-factor=uint32 1` 并重新生成 `greeter-dconf-defaults`，以及预生成 fontconfig 字体缓存。
+
+### GitHub Actions 通用 artifacts（源码构建）
+
 | Artifact | 内容 |
 |---|---|
 | `boot-base-aarch64` | `uml-boot-base-aarch64.cpio.gz` |
-| `ubuntu-rootfs-img` | `ubuntu-26.04.1-arm64-kernarium.ext4`（本次构建：2.1 GB，sha256 `1a23765c3705b08ec7fd9b07a5d16be6a6dd480563e81a67d13b8d06365c8c5e`） |
-| `Kernarium-unsigned-ipa` | `Kernarium-unsigned.ipa`（约 480 MB）+ `sha256.txt`（本次构建：`3b2d9183bf15a9f074cee488604b1c4e80d3ecea2c1c5cc6d211f58d51c745bd`） |
+| `ubuntu-rootfs-img` | `ubuntu-26.04.1-arm64-kernarium.ext4`（按对应 workflow run 生成；`main` 分支仍是旧 LXQt / XFCE 构建，GNOME 50 见 `ubuntu-desktop-gnome` 分支） |
+| `Kernarium-unsigned-ipa` | `Kernarium-unsigned.ipa` + `sha256.txt`（按 workflow run 生成，不等同于 build 4 Release 完整包） |
 
 `ipa` job 通过 `fileSystemSynchronizedGroups` 自动收录新增的 `JitAcceleration.swift` 与内置 `.ext4`，无需手改 `project.pbxproj`。
