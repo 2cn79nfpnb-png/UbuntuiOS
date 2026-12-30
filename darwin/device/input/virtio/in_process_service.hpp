@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "platform/descriptor.hpp"
 #include "protocol.hpp"
 #include "virtio_input_device.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -23,6 +25,7 @@ public:
     InProcessInputService(const InProcessInputService&) = delete;
     InProcessInputService& operator=(const InProcessInputService&) = delete;
 
+    [[nodiscard]] uml::platform::UniqueDescriptor takeConnectionDescriptor();
     [[nodiscard]] std::string takeConnectionName();
     void send(std::span<const protocol::InputEvent> events) noexcept;
     /* States the device's one switch before the guest probes it
@@ -35,6 +38,10 @@ public:
         return events_;
     }
     void stop() noexcept;
+    /* The two halves of the service's stop() for the end of a process, as
+     * InProcessVhostUserService gives them. */
+    void requestStop() noexcept;
+    [[nodiscard]] bool joinBefore(std::chrono::steady_clock::time_point deadline) noexcept;
 
 private:
     std::shared_ptr<EventQueue> events_;

@@ -6,6 +6,7 @@ whether its group is killed or it dies alone, nor its staged guest files for
 longer than the next guest's start."""
 
 from __future__ import annotations
+
 # Standalone runners must not leave source-adjacent bytecode caches.
 __import__("sys").dont_write_bytecode = True
 
@@ -43,6 +44,8 @@ HARNESS = "\n".join(
         "import os, pathlib, sys, time",
         f"sys.path.insert(0, {str(SUPPORT)!r})",
         "import guest as guest_support",
+        # What the host holds is not under test here either.
+        "guest_support.process_states = lambda: []",
         "emulator = pathlib.Path(sys.argv[1])",
         "guest = guest_support.Guest(",
         "    emulator=emulator,",
@@ -95,6 +98,12 @@ class AttachedGuestSessionTests(unittest.TestCase):
         # process shares.
         self.temporary = pathlib.Path(directory.name, "tmp")
         self.temporary.mkdir()
+        # What the host holds is not under test: an emulator another run left
+        # in the kernel's exit would refuse every start below.
+        processes = mock.patch.object(guest_support, "process_states", return_value=[])
+        processes.start()
+        self.addCleanup(processes.stop)
+        self.addCleanup(guest_support.STUCK_EXIT_PIDS.clear)
 
     def private_temporary_directory(self) -> contextlib.AbstractContextManager:
         return mock.patch.object(tempfile, "tempdir", str(self.temporary))
@@ -179,9 +188,7 @@ class AttachedGuestSessionTests(unittest.TestCase):
         )
         self.addCleanup(guest.close)
         for message in ("first command", "second command"):
-            result = guest.run_command(
-                f"test ! -t 0 && test -t 1 && printf '%s' '{message}'"
-            )
+            result = guest.run_command(f"test ! -t 0 && test -t 1 && printf '%s' '{message}'")
             self.assertEqual(result.return_code, 0)
             self.assertEqual(result.output, message)
         guest._write("exit\n")
@@ -222,18 +229,12 @@ class AttachedGuestSessionTests(unittest.TestCase):
             [str(self.emulator)], separate_host_output=True
         ) as process:
             self.assertTrue(process.wait_for_exit(PROCESS_WAIT_SECONDS))
-            self.assertEqual(
-                process.output(), "PASS swp/a probe line: raises SIGILL"
-            )
-            self.assertEqual(
-                process.host_output(), "Darwin host fault: signal=4"
-            )
+            self.assertEqual(process.output(), "PASS swp/a probe line: raises SIGILL")
+            self.assertEqual(process.host_output(), "Darwin host fault: signal=4")
             self.assertEqual(process.return_code, 3)
         with guest_support.ConsoleProcess([str(self.emulator)]) as process:
             self.assertTrue(process.wait_for_exit(PROCESS_WAIT_SECONDS))
-            self.assertIn(
-                "rDarwin host fault: signal=4\naises SIGILL", process.output()
-            )
+            self.assertIn("rDarwin host fault: signal=4\naises SIGILL", process.output())
             self.assertIn("stderr is the terminal", process.output())
             self.assertEqual(process.host_output(), "")
 
@@ -252,12 +253,7 @@ class AttachedGuestSessionTests(unittest.TestCase):
             "os._exit(3)\n"
         )
         stand_ins = {
-            "blocking": (
-                "#!/bin/sh\n"
-                f"printf '{lines[0]}'\n"
-                f"printf '{lines[1]}' >&2\n"
-                "exit 3\n"
-            ),
+            "blocking": (f"#!/bin/sh\nprintf '{lines[0]}'\nprintf '{lines[1]}' >&2\nexit 3\n"),
             "non-blocking": (
                 "#!/bin/sh\n"
                 f"exec {shlex.quote(sys.executable)} -I -S -c "
@@ -267,19 +263,12 @@ class AttachedGuestSessionTests(unittest.TestCase):
         for mode, stand_in in stand_ins.items():
             with self.subTest(mode):
                 self.emulator.write_text(stand_in, encoding="utf-8")
-                with guest_support.ConsoleProcess(
-                    [str(self.emulator)]
-                ) as process:
+                with guest_support.ConsoleProcess([str(self.emulator)]) as process:
                     deadline = time.monotonic() + PROCESS_WAIT_SECONDS
-                    while (
-                        process.return_code is None
-                        and time.monotonic() < deadline
-                    ):
+                    while process.return_code is None and time.monotonic() < deadline:
                         time.sleep(0.01)
                     self.assertEqual(process.return_code, 3)
-                    self.assertTrue(
-                        process.wait_for_exit(PROCESS_WAIT_SECONDS)
-                    )
+                    self.assertTrue(process.wait_for_exit(PROCESS_WAIT_SECONDS))
                     self.assertEqual(
                         process.output(),
                         "PASS probe verdict\nDarwin host fault: signal=4",
@@ -290,18 +279,14 @@ class AttachedGuestSessionTests(unittest.TestCase):
         # when the emulator exits, and a wait wakes on the exit itself. The
         # stand-in exits without output once it reads the line the test
         # writes after the console is set up.
-        self.emulator.write_text(
-            "#!/bin/sh\nread line\nexit 0\n", encoding="utf-8"
-        )
+        self.emulator.write_text("#!/bin/sh\nread line\nexit 0\n", encoding="utf-8")
         with guest_support.ConsoleProcess([str(self.emulator)]) as process:
             process._write("\n")
             deadline = time.monotonic() + PROCESS_WAIT_SECONDS
             while process.return_code is None and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(process.return_code, 0)
-            readable, _, _ = select.select(
-                process._readable(), [], [], PROCESS_WAIT_SECONDS
-            )
+            readable, _, _ = select.select(process._readable(), [], [], PROCESS_WAIT_SECONDS)
             self.assertTrue(readable)
             process._drain()
             self.assertEqual(process.output(), "")
@@ -321,8 +306,7 @@ class AttachedGuestSessionTests(unittest.TestCase):
         release = self.temporary / "release"
         with self.assertRaises(guest_support.CommandTimeout) as raised:
             guest.run_command(
-                f"printf '%s' partial-output; while [ ! -e {release} ]; "
-                "do sleep 0.05; done",
+                f"printf '%s' partial-output; while [ ! -e {release} ]; do sleep 0.05; done",
                 3,
             )
         release.touch()
@@ -356,16 +340,16 @@ class AttachedGuestSessionTests(unittest.TestCase):
             f"record={record}\n"
             'printf \'%s\\n\' "$@" > "$record/arguments"\n'
             "index=0\n"
-            'for argument; do\n'
+            "for argument; do\n"
             '    case "$argument" in\n'
             "    --guest-file=*)\n"
-            '        pair=${argument#--guest-file=}\n'
+            "        pair=${argument#--guest-file=}\n"
             '        cp "${pair#*=}" "$record/file-$index"\n'
             '        ls -l "${pair#*=}" | cut -c1-10 > "$record/mode-$index"\n'
-            '        index=$((index + 1)) ;;\n'
+            "        index=$((index + 1)) ;;\n"
             "    esac\n"
             "done\n"
-            ": > \"$record/done\"\n"
+            ': > "$record/done"\n'
             f"{then}\n",
             encoding="utf-8",
         )
@@ -388,9 +372,7 @@ class AttachedGuestSessionTests(unittest.TestCase):
             swap_size="64M",
             overlay_shell=True,
             payloads={
-                "/usr/local/libexec/uml-test/probe": guest_support.GuestFile(
-                    b"probe bytes", 0o755
-                ),
+                "/usr/local/libexec/uml-test/probe": guest_support.GuestFile(b"probe bytes", 0o755),
                 "/etc/uml-test.conf": guest_support.GuestFile(b"setting=1\n"),
             },
         )
@@ -413,23 +395,15 @@ class AttachedGuestSessionTests(unittest.TestCase):
             ],
         )
         rest = [a for a in arguments if not a.startswith("--guest-file=")]
-        self.assertEqual(
-            rest[:2], ["--execution-engine=jit", "ubd0c=/images/rootfs.erofs"]
-        )
+        self.assertEqual(rest[:2], ["--execution-engine=jit", "ubd0c=/images/rootfs.erofs"])
         self.assertTrue(rest[2].startswith("ubd1="))
-        self.assertEqual(
-            rest[3:], ["mem=2G", "ncpus=2", "console=tty0", "console=ttyS0"]
-        )
+        self.assertEqual(rest[3:], ["mem=2G", "ncpus=2", "console=tty0", "console=ttyS0"])
         self.assertFalse(
             [a for a in rest if a.split("=", 1)[0] in ("root", "rootfstype", "init", "ip")],
             "the launcher's per-run initramfs owns the root and the init",
         )
-        contents = [
-            (record / f"file-{index}").read_bytes() for index in range(5)
-        ]
-        self.assertEqual(
-            contents[0], b"UML_BOOT_ENTRY=/usr/local/libexec/uml-session\n"
-        )
+        contents = [(record / f"file-{index}").read_bytes() for index in range(5)]
+        self.assertEqual(contents[0], b"UML_BOOT_ENTRY=/usr/local/libexec/uml-session\n")
         self.assertEqual(contents[1], guest_support.SESSION_SCRIPT.read_bytes())
         self.assertEqual(
             contents[2].decode().splitlines(),
@@ -443,15 +417,10 @@ class AttachedGuestSessionTests(unittest.TestCase):
             ],
         )
         self.assertEqual(contents[3:], [b"setting=1\n", b"probe bytes"])
-        self.assertEqual(
-            (record / "mode-4").read_text().strip(), "-rwxr-xr-x"
-        )
-        self.assertEqual(
-            (record / "mode-3").read_text().strip(), "-rw-r--r--"
-        )
+        self.assertEqual((record / "mode-4").read_text().strip(), "-rwxr-xr-x")
+        self.assertEqual((record / "mode-3").read_text().strip(), "-rw-r--r--")
         staging = pathlib.Path(
-            next(a for a in arguments if a.startswith("--guest-file=/boot.env="))
-            .split("=", 2)[2]
+            next(a for a in arguments if a.startswith("--guest-file=/boot.env=")).split("=", 2)[2]
         ).parent
         self.assertTrue(staging.is_dir())
         self.stop(guest)
@@ -696,7 +665,7 @@ class AttachedGuestSessionTests(unittest.TestCase):
         self.emulator.write_text(
             "#!/bin/sh\n"
             "printf \"Darwin: CPU1's thread-specific data is not where "
-            "expected; reading the CPU through pthread_getspecific()\\n\" >&2\n"
+            'expected; reading the CPU through pthread_getspecific()\\n" >&2\n'
             "printf 'UML_SESSION_READY:/bin/sh\\n# '\n"
             "exec /bin/sh\n",
             encoding="utf-8",
@@ -729,9 +698,7 @@ class AttachedGuestSessionTests(unittest.TestCase):
             guest.boot_to_shell(PROCESS_WAIT_SECONDS)
         self.assertIn("UML_SESSION_ERROR:cannot mount /run", guest.output())
 
-    def start_harness(
-        self, *arguments: str
-    ) -> tuple[subprocess.Popen[str], int, int]:
+    def start_harness(self, *arguments: str) -> tuple[subprocess.Popen[str], int, int]:
         """Start HARNESS in a process group of its own and return it with the
         process IDs of its guest and the guest's watchdog. Its guest files go to
         this test's temporary directory, since a harness killed outright
@@ -761,9 +728,7 @@ class AttachedGuestSessionTests(unittest.TestCase):
             "still burns host cores, quietly oversubscribing later benchmarks",
         )
 
-    def assert_dying_alone_takes_the_guest(
-        self, emulator_pid: int, watchdog_pid: int
-    ) -> None:
+    def assert_dying_alone_takes_the_guest(self, emulator_pid: int, watchdog_pid: int) -> None:
         self.assertTrue(
             wait_until_gone(emulator_pid, PROCESS_WAIT_SECONDS),
             "the guest outlived a harness that died alone: its watchdog did not "
@@ -821,17 +786,13 @@ class AttachedGuestSessionTests(unittest.TestCase):
         os.write(lifeline, guest_support.LIFELINE_STAND_DOWN)
         os.close(lifeline)
         self.assertEqual(watchdog.wait(timeout=PROCESS_WAIT_SECONDS), 0)
-        self.assertIsNone(
-            process.poll(), "a watchdog stood down still killed its process"
-        )
+        self.assertIsNone(process.poll(), "a watchdog stood down still killed its process")
 
     def test_a_lifeline_ending_unannounced_kills_its_process(self) -> None:
         process, lifeline, watchdog = self.start_lifeline()
         os.close(lifeline)
         self.assertEqual(watchdog.wait(timeout=PROCESS_WAIT_SECONDS), 0)
-        self.assertEqual(
-            process.wait(timeout=PROCESS_WAIT_SECONDS), -signal.SIGKILL
-        )
+        self.assertEqual(process.wait(timeout=PROCESS_WAIT_SECONDS), -signal.SIGKILL)
 
     def test_a_watchdog_ends_with_its_process(self) -> None:
         # The lifeline stays open: the watchdog leaves because its process
@@ -906,9 +867,10 @@ class AttachedGuestSessionTests(unittest.TestCase):
                 self.assertIn(f"uml-kern{pid}", made)
                 # What is under test is the SIGKILL that follows an ignored
                 # SIGTERM, not the orderly halt or the grace periods before it.
-                with mock.patch.object(guest, "shutdown", return_value=False), \
-                        mock.patch.object(
-                            guest_support.Guest, "STOP_GRACE_SECONDS", 0.5):
+                with (
+                    mock.patch.object(guest, "shutdown", return_value=False),
+                    mock.patch.object(guest_support.Guest, "STOP_GRACE_SECONDS", 0.5),
+                ):
                     guest.close()
         self.assertEqual(guest.return_code, -signal.SIGKILL)
         left = sorted(
@@ -917,6 +879,241 @@ class AttachedGuestSessionTests(unittest.TestCase):
             if not path.name.startswith("uml-guest-files-")
         )
         self.assertEqual(left, sorted(path.name for path in others))
+
+    def stop_line_emulator(self, then: str) -> None:
+        """An emulator that prints the line the guest kernel prints at the end
+        of its run, then runs ``then``."""
+        self.emulator.write_text(
+            f"#!/bin/sh\necho 'Darwin UML stopped: result=0 exitcode=0' >&2\n{then}\n",
+            encoding="utf-8",
+        )
+
+    def console_process_after_the_stop_line(self) -> guest_support.ConsoleProcess:
+        console = guest_support.ConsoleProcess([str(self.emulator)])
+        self.addCleanup(self.reap_console, console)
+        console._read_until(re.compile(rb"Darwin UML stopped"), PROCESS_WAIT_SECONDS)
+        return console
+
+    def reap_console(self, console: guest_support.ConsoleProcess) -> None:
+        if console._process.poll() is None:
+            console._process.kill()
+        console._process.wait()
+        console._input.close()
+        console._close_console()
+        console._close_host()
+        console._release_lifeline()
+
+    def test_a_stop_line_and_state_e_after_the_wait_is_its_own_error(self) -> None:
+        self.stop_line_emulator("exec sleep 3600")
+        console = self.console_process_after_the_stop_line()
+        with (
+            mock.patch.object(guest_support, "EXIT_STUCK_SECONDS", 0.5),
+            mock.patch.object(guest_support, "process_state", return_value="?E"),
+        ):
+            with self.assertRaises(guest_support.EmulatorExitStuck) as caught:
+                console.close()
+        self.assertIn(str(console.process_id), str(caught.exception))
+        self.assertIn(console.process_id, guest_support.STUCK_EXIT_PIDS)
+        # Nothing was sent to it: not the stop, not the kill, not the
+        # watchdog's, which was stood down.
+        self.assertIsNone(console.return_code)
+        console._watchdog.wait(timeout=PROCESS_WAIT_SECONDS)
+        self.assertTrue(guest_support.process_alive(console.process_id))
+        self.assertIsNone(console._process.poll())
+
+    def test_nothing_else_starts_beside_a_stuck_exit(self) -> None:
+        self.stop_line_emulator("exec sleep 3600")
+        console = self.console_process_after_the_stop_line()
+        with (
+            mock.patch.object(guest_support, "EXIT_STUCK_SECONDS", 0.2),
+            mock.patch.object(guest_support, "process_state", return_value="?E"),
+        ):
+            with self.assertRaises(guest_support.EmulatorExitStuck):
+                console.close()
+        with mock.patch.object(guest_support.subprocess, "Popen") as started:
+            with self.assertRaises(guest_support.EmulatorExitStuck):
+                guest_support.ConsoleProcess([str(self.emulator)])
+            with self.assertRaises(guest_support.EmulatorExitStuck):
+                guest_support.Guest(
+                    emulator=self.emulator,
+                    rootfs=pathlib.Path("/nonexistent/rootfs.erofs"),
+                    memory="4G",
+                    workspace="tmpfs",
+                    init_shell=True,
+                )
+        started.assert_not_called()
+
+    def ignoring_the_stop(self) -> guest_support.ConsoleProcess:
+        """An emulator that has not ended its run and takes no SIGTERM."""
+        self.emulator.write_text(
+            "#!/bin/sh\ntrap '' TERM\necho running >&2\nwhile true; do sleep 0.1; done\n",
+            encoding="utf-8",
+        )
+        console = guest_support.ConsoleProcess([str(self.emulator)])
+        self.addCleanup(self.reap_console, console)
+        console._read_until(re.compile(rb"running"), PROCESS_WAIT_SECONDS)
+        return console
+
+    def test_a_stop_that_ends_in_state_e_is_its_own_error(self) -> None:
+        console = self.ignoring_the_stop()
+        with (
+            mock.patch.object(guest_support.ConsoleProcess, "STOP_GRACE_SECONDS", 0.5),
+            mock.patch.object(guest_support, "process_state", return_value="?E"),
+        ):
+            with self.assertRaises(guest_support.EmulatorExitStuck) as caught:
+                console.close()
+        self.assertIn(str(console.process_id), str(caught.exception))
+        self.assertIn("restart this host before starting another guest", str(caught.exception))
+        self.assertIn(console.process_id, guest_support.STUCK_EXIT_PIDS)
+        # The kill was not sent, and the watchdog is stood down.
+        self.assertIsNone(console.return_code)
+        console._watchdog.wait(timeout=PROCESS_WAIT_SECONDS)
+        self.assertIsNone(console._process.poll())
+        with mock.patch.object(guest_support.subprocess, "Popen") as started:
+            with self.assertRaises(guest_support.EmulatorExitStuck):
+                guest_support.ConsoleProcess([str(self.emulator)])
+        started.assert_not_called()
+
+    def test_a_stop_that_ends_in_another_state_is_killed_as_before(self) -> None:
+        console = self.ignoring_the_stop()
+        with (
+            mock.patch.object(guest_support.ConsoleProcess, "STOP_GRACE_SECONDS", 0.5),
+            mock.patch.object(guest_support, "process_state", return_value="R"),
+        ):
+            console.close()
+        self.assertEqual(console.return_code, -signal.SIGKILL)
+        self.assertEqual(guest_support.STUCK_EXIT_PIDS, set())
+
+    def test_an_emulator_that_leaves_in_the_wait_is_not_stuck(self) -> None:
+        self.stop_line_emulator("sleep 1")
+        console = self.console_process_after_the_stop_line()
+        with mock.patch.object(guest_support, "process_state", return_value="?E") as state:
+            console.close()
+        state.assert_not_called()
+        self.assertEqual(console.return_code, 0)
+        self.assertEqual(guest_support.STUCK_EXIT_PIDS, set())
+
+    def test_an_emulator_in_another_state_after_the_stop_line_is_stopped(self) -> None:
+        self.stop_line_emulator("exec sleep 3600")
+        console = self.console_process_after_the_stop_line()
+        with (
+            mock.patch.object(guest_support, "EXIT_STUCK_SECONDS", 0.3),
+            mock.patch.object(guest_support, "process_state", return_value="S"),
+        ):
+            console.close()
+        self.assertEqual(console.return_code, -signal.SIGTERM)
+        self.assertEqual(guest_support.STUCK_EXIT_PIDS, set())
+
+    def test_an_emulator_that_has_not_ended_its_run_is_stopped_as_before(self) -> None:
+        # The state alone is no verdict: only a process that ended its run
+        # and cannot leave is stuck. This one never printed the line.
+        self.emulator.write_text("#!/bin/sh\necho running >&2\nexec sleep 3600\n")
+        console = guest_support.ConsoleProcess([str(self.emulator)])
+        self.addCleanup(self.reap_console, console)
+        console._read_until(re.compile(rb"running"), PROCESS_WAIT_SECONDS)
+        with (
+            mock.patch.object(guest_support, "EXIT_STUCK_SECONDS", 0.3),
+            mock.patch.object(guest_support, "process_state", return_value="?E") as state,
+        ):
+            console.close()
+        state.assert_not_called()
+        self.assertEqual(console.return_code, -signal.SIGTERM)
+
+    def test_the_stop_grace_outlasts_the_launchers_settling_of_the_gpu(self) -> None:
+        # A launcher that was asked to stop settles the host's GPU work first,
+        # for up to five seconds, and a kill in that time leaves the work open.
+        self.emulator.write_text(
+            "#!/bin/sh\n"
+            "trap 'sleep 3; exit 0' TERM\n"
+            "echo ready >&2\n"
+            "while true; do sleep 0.1; done\n",
+            encoding="utf-8",
+        )
+        console = guest_support.ConsoleProcess([str(self.emulator)])
+        self.addCleanup(self.reap_console, console)
+        console._read_until(re.compile(rb"ready"), PROCESS_WAIT_SECONDS)
+        console.close()
+        self.assertEqual(console.return_code, 0)
+        self.assertGreaterEqual(guest_support.ConsoleProcess.STOP_GRACE_SECONDS, 10.0)
+
+    def test_a_parentless_emulator_in_state_e_refuses_a_start(self) -> None:
+        stuck = [(4242, 1, "?E", "(uml-darwin)")]
+        with (
+            mock.patch.object(guest_support, "process_states", return_value=stuck),
+            mock.patch.object(guest_support, "EXIT_STUCK_SECONDS", 0.2),
+            mock.patch.object(guest_support.subprocess, "Popen") as started,
+        ):
+            with self.assertRaises(guest_support.EmulatorExitStuck) as caught:
+                guest_support.ConsoleProcess([str(self.emulator)])
+        self.assertIn("4242", str(caught.exception))
+        started.assert_not_called()
+
+    def test_other_processes_in_the_exit_do_not_refuse_a_start(self) -> None:
+        others = [
+            (1, 0, "Ss", "/sbin/launchd"),
+            (4242, 1, "S", "/path/uml-darwin"),
+            (4243, 1, "?E", "(sleep)"),
+        ]
+        with (
+            mock.patch.object(guest_support, "process_states", return_value=others),
+            mock.patch.object(guest_support, "EXIT_STUCK_SECONDS", 0.2),
+        ):
+            console = guest_support.ConsoleProcess([str(self.emulator)])
+        self.addCleanup(self.reap_console, console)
+
+    def test_an_emulator_in_state_e_that_has_its_parent_refuses_a_start(self) -> None:
+        # The parent of a stuck exit can be a harness that is still waiting
+        # for it: it is the same emulator whether or not launchd owns it.
+        stuck = [(4244, 77, "?E", "(uml-darwin)")]
+        with (
+            mock.patch.object(guest_support, "process_states", return_value=stuck),
+            mock.patch.object(guest_support, "EXIT_STUCK_SECONDS", 0.2),
+            mock.patch.object(guest_support.subprocess, "Popen") as started,
+        ):
+            with self.assertRaises(guest_support.EmulatorExitStuck) as caught:
+                guest_support.ConsoleProcess([str(self.emulator)])
+        self.assertIn("4244", str(caught.exception))
+        self.assertIn("restart this host before starting another guest", str(caught.exception))
+        self.assertIn(4244, guest_support.STUCK_EXIT_PIDS)
+        started.assert_not_called()
+
+    def test_two_emulators_that_each_pass_through_the_exit_refuse_nothing(self) -> None:
+        # One that leaves the state and another that enters it are two
+        # normal exits: the wait is for the same process.
+        passing = [
+            [(4242, 77, "?E", "(uml-darwin)")],
+            [(4245, 77, "?E", "(uml-darwin)")],
+            [],
+        ]
+        with (
+            mock.patch.object(guest_support, "process_states", side_effect=passing),
+            mock.patch.object(guest_support, "time") as clock,
+        ):
+            clock.monotonic.side_effect = [0.0, 11.0, 22.0]
+            guest_support.refuse_beside_stuck_exit(10.0)
+
+    def test_an_orphan_that_leaves_the_exit_in_the_wait_refuses_nothing(self) -> None:
+        leaving = [
+            [(4242, 1, "?E", "(uml-darwin)")],
+            [(4242, 1, "?E", "(uml-darwin)")],
+            [],
+        ]
+        with (
+            mock.patch.object(guest_support, "process_states", side_effect=leaving),
+            mock.patch.object(guest_support, "EXIT_STUCK_SECONDS", 30.0),
+        ):
+            console = guest_support.ConsoleProcess([str(self.emulator)])
+        self.addCleanup(self.reap_console, console)
+
+    def test_the_stuck_process_this_host_shows_is_recognised(self) -> None:
+        # What ps prints for an emulator in the kernel's exit: no path, its
+        # name in parentheses, and a state of E.
+        self.assertTrue(guest_support.emulator_program("(uml-darwin)"))
+        self.assertTrue(guest_support.emulator_program("/x/uml-darwin-android17"))
+        self.assertFalse(guest_support.emulator_program("(sleep)"))
+        self.assertTrue(guest_support.exiting("?E"))
+        self.assertTrue(guest_support.exiting("UE"))
+        self.assertFalse(guest_support.exiting("Ss"))
 
     def test_swap_images_of_exited_processes_are_removed(self) -> None:
         finished = subprocess.Popen(["/usr/bin/true"])

@@ -39,6 +39,7 @@ The contract is the guest RAM paragraph of kernel/common/README.md.
 """
 
 from __future__ import annotations
+
 # Standalone runners must not leave source-adjacent bytecode caches.
 __import__("sys").dont_write_bytecode = True
 
@@ -47,8 +48,6 @@ import os
 import pathlib
 import re
 import shutil
-import socket
-import struct
 import sys
 import tempfile
 import time
@@ -58,6 +57,7 @@ REPOSITORY = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPOSITORY / "tests" / "integration" / "support"))
 
 from guest import Guest  # noqa: E402
+from guest_console import GuestConsole, console_argument  # noqa: E402
 
 
 MEMORY = "2G"
@@ -87,9 +87,6 @@ UNTRIMMED_SECONDS = 10
 # The longest back-off is 32 intervals of 2 s, and a pass after it.
 RESUME_SECONDS = 100
 REQUEST_SECONDS = 60.0
-MCONSOLE_MAGIC = 0xCAFEBABE
-MCONSOLE_VERSION = 2
-MCONSOLE_DATA = 512
 TRIMMED = re.compile(
     r"^trimmed (\d+) KiB in \d+ ms, compacted in (\d+) ms, "
     r"released (\d+) KiB in \d+ ms$"
@@ -107,52 +104,28 @@ ENABLED = "/sys/module/page_cache_trim/parameters/enabled"
 
 
 class ManagementConsole:
-    """Requests to the guest's management console, each answered at a socket
-    of its own, that keep the guest's serial console drained meanwhile."""
+    """Requests to the guest's management console that keep the guest's serial
+    console drained meanwhile."""
 
     def __init__(self, guest: Guest, private: pathlib.Path) -> None:
         self._guest = guest
-        self._directory = private / f"uml-kern{guest.process_id}"
-        self._sent = 0
+        self._console = GuestConsole(private)
 
     def request(self, command: str) -> tuple[int, str]:
-        console = self._directory / "mconsole"
-        if not console.is_socket():
-            raise RuntimeError(f"the guest's management console is not {console}")
-        self._sent += 1
-        reply = self._directory / f"mc-trim-{self._sent}"
-        reply.unlink(missing_ok=True)
-        endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        request = self._console.send(command)
         try:
-            endpoint.bind(str(reply))
-            data = command.encode()
-            endpoint.sendto(
-                struct.pack("<III", MCONSOLE_MAGIC, MCONSOLE_VERSION, len(data))
-                + data.ljust(MCONSOLE_DATA, b"\0"),
-                str(console),
-            )
-            endpoint.setblocking(False)
             deadline = time.monotonic() + REQUEST_SECONDS
-            while True:
-                try:
-                    answer = endpoint.recv(12 + MCONSOLE_DATA)
-                    break
-                except BlockingIOError:
-                    pass
+            while (answer := request.answer()) is None:
                 if time.monotonic() > deadline:
-                    raise RuntimeError(
-                        f"mconsole {command}: no reply in {REQUEST_SECONDS:g} s"
-                    )
+                    raise RuntimeError(f"mconsole {command}: no reply in {REQUEST_SECONDS:g} s")
                 if self._guest.wait_for_exit(0.05):
                     raise RuntimeError(
                         f"the guest exited with status {self._guest.return_code}:\n"
                         + self._guest.output()[-4000:]
                     )
         finally:
-            endpoint.close()
-            reply.unlink(missing_ok=True)
-        error, _, length = struct.unpack_from("<III", answer)
-        return error, answer[12:12 + length].decode(errors="replace").rstrip("\0")
+            request.close()
+        return answer
 
     def accepted(self, command: str) -> str:
         error, text = self.request(command)
@@ -169,8 +142,7 @@ def number(output: str, name: str) -> int:
 
 
 def inactive(guest: Guest) -> int:
-    return number(guest.check_command(STATE + "echo INACTIVE=$(inactive)", 30),
-                  "INACTIVE")
+    return number(guest.check_command(STATE + "echo INACTIVE=$(inactive)", 30), "INACTIVE")
 
 
 def enabled(guest: Guest) -> str:
@@ -204,14 +176,11 @@ def require_untrimmed(guest: Guest, phase: str) -> None:
         )
 
 
-def wait_until_trimmed(
-    guest: Guest, floor_kib: int, seconds: int, phase: str
-) -> int:
+def wait_until_trimmed(guest: Guest, floor_kib: int, seconds: int, phase: str) -> int:
     """Return how long the inactive file cache took to reach the floor."""
     limit = floor_kib + SLACK_MIB * 1024
     output = guest.check_command(
-        STATE
-        + f"waited=0; while [ \"$(inactive)\" -gt {limit} ] && "
+        STATE + f'waited=0; while [ "$(inactive)" -gt {limit} ] && '
         f"[ $waited -lt {seconds} ]; do sleep 1; waited=$((waited + 1)); "
         "done; echo WAITED=$waited; echo INACTIVE=$(inactive)",
         seconds + 60,
@@ -252,15 +221,10 @@ def trim_once(guest: Guest, console: ManagementConsole, floor_kib: int) -> str:
             f"trim once took {cached} KiB of inactive file cache to "
             f"{left} KiB but replied {reply!r}"
         )
-    return (
-        f"trim once took {trimmed // 1024} MiB, released "
-        f"{released // 1024} MiB in {took:.2f} s"
-    )
+    return f"trim once took {trimmed // 1024} MiB, released {released // 1024} MiB in {took:.2f} s"
 
 
-def trim_fragmented(
-    guest: Guest, console: ManagementConsole, page: int
-) -> str:
+def trim_fragmented(guest: Guest, console: ManagementConsole, page: int) -> str:
     """Files copied a page at a time into a tmpfs file, which stays in use,
     leave cache that frees memory only in pieces smaller than the host's
     chunks. File cache and tmpfs pages are both movable, so they take turns
@@ -281,8 +245,7 @@ def trim_fragmented(
     )
     if number(output, "LEFT") > 0:
         raise RuntimeError(
-            f"the image has less than {FRAGMENT_MIB} MiB in files of "
-            f"{FRAGMENT_FILES!r}"
+            f"the image has less than {FRAGMENT_MIB} MiB in files of {FRAGMENT_FILES!r}"
         )
     reply = console.accepted("trim once")
     trimmed, compacted_ms, released = pass_amounts(reply)
@@ -301,8 +264,7 @@ def trim_fragmented(
 def working_set(guest: Guest, page: int) -> tuple[int, int]:
     """Bytes read back of bytes read again in the judged steps."""
     output = guest.check_command(
-        STATE
-        + f"k=0; while [ $k -lt {STEPS} ]; do "
+        STATE + f"k=0; while [ $k -lt {STEPS} ]; do "
         f"dd if=/dev/ubda of=/dev/null bs=1M count={CHUNK_MIB} "
         f"skip=$((k * {CHUNK_MIB})) 2>/dev/null; "
         f"if [ $k -ge {LAG_STEPS} ]; then "
@@ -326,16 +288,13 @@ def working_set(guest: Guest, page: int) -> tuple[int, int]:
     return read_back, read_again
 
 
-def run(
-    emulator: pathlib.Path, rootfs: pathlib.Path, engine: str,
-    private: pathlib.Path
-) -> None:
+def run(emulator: pathlib.Path, rootfs: pathlib.Path, engine: str, private: pathlib.Path) -> None:
     with Guest(
         emulator,
         rootfs,
         MEMORY,
         "tmpfs",
-        ("ncpus=2",),
+        ("ncpus=2", console_argument(private)),
         init_shell=True,
         engine=engine,
     ) as guest:
@@ -360,9 +319,7 @@ def run(
         read_cold(guest, "on")
         cold = wait_until_trimmed(guest, floor_kib, COLD_SECONDS, "cold")
         read_back, read_again = working_set(guest, page)
-        resumed = wait_until_trimmed(
-            guest, floor_kib, RESUME_SECONDS, "after the working set"
-        )
+        resumed = wait_until_trimmed(guest, floor_kib, RESUME_SECONDS, "after the working set")
 
         console.accepted("trim off")
         if enabled(guest) != "N":
@@ -377,7 +334,7 @@ def run(
         if failure is not None:
             raise RuntimeError(
                 f"the guest printed {failure[0]!r}:\n"
-                + guest.output()[max(0, failure.start() - 2000):][:6000]
+                + guest.output()[max(0, failure.start() - 2000) :][:6000]
             )
         print(
             f"page {page} B: off at boot; {once}; on: cold cache trimmed in "
@@ -401,8 +358,7 @@ def main() -> int:
     os.environ["TMPDIR"] = str(private)
     tempfile.tempdir = str(private)
     try:
-        run(arguments.emulator.resolve(), arguments.rootfs.resolve(),
-            arguments.engine, private)
+        run(arguments.emulator.resolve(), arguments.rootfs.resolve(), arguments.engine, private)
     finally:
         shutil.rmtree(private, ignore_errors=True)
     return 0

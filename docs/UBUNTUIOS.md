@@ -140,3 +140,10 @@ build 4 的 rootfs 修复包括：补齐 GDM 的 `gdm-theme.gresource` / `gdm-ic
 | `Kernarium-unsigned-ipa` | `Kernarium-unsigned.ipa` + `sha256.txt`（按 workflow run 生成，不等同于 build 4 Release 完整包） |
 
 `ipa` job 通过 `fileSystemSynchronizedGroups` 自动收录新增的 `JitAcceleration.swift` 与内置 `.ext4`，无需手改 `project.pbxproj`。
+
+## 6. 上游同步与 KVM 限制
+
+2026-12-30：`main` 已合并上游 Kernarium `4c56c337`（基线为 2026-12-01 的 `66be6aed`），合并时保留 UbuntuiOS 的 Ubuntu 根镜像脚本、Info.plist、JIT 加速、GNOME 打包与文档改动，并继续适配 iOS 26.5 SDK（音频会话、手柄设置、JIT display link 中的 iOS 27 API 走兼容分支）。
+
+- 上游带来的 CPU / GPU 加速更新位于 `darwin/cpu/`、`darwin/device/gpu/`、`dependencies/`、`kernel/` 等目录；本次仅完成代码同步，仍需通过 macOS CI 重新构建并验证 IPA。
+- **KVM 不可用**：UbuntuiOS 的 Linux 是 User-Mode Linux 客户机，运行在 iOS 应用用户态（EL0），没有 `/dev/kvm`，也无法访问 arm64 EL2 虚拟化；因此容器里不能使用 KVM 加速。Docker 可以运行，但其中的 QEMU/KVM 只能退化为 QEMU TCG 软件模拟。

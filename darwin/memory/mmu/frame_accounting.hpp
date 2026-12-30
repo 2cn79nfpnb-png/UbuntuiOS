@@ -109,6 +109,11 @@ public:
 	static void release_holder(GenerationState &state, std::uint64_t page,
 		std::uintptr_t word) noexcept;
 
+	/* Whether a mapping may still have translations, while the writer
+	 * holds its mapping lock exclusively, before removing its holder. */
+	[[nodiscard]] static bool may_hold_code(MappedBacking &backing,
+		std::uint64_t offset, std::uint64_t page) noexcept;
+
 	/* The change of the primitive that reserved took effect or did not: the
 	 * locations it added stay, or are taken back. Idempotent. */
 	static void commit(GenerationState &state) noexcept;
@@ -280,10 +285,11 @@ public:
 		std::uint64_t page, std::uint64_t in_page, std::uint64_t length,
 		std::uint64_t *own, std::size_t capacity) noexcept;
 	/* The same for a write the kernel made through its own alias of the
-	 * frame. */
-	static void publish_kernel_write(MappedBacking &backing,
+	 * frame. Whether `watched` heard of it at its page `watched_page`. */
+	static bool publish_kernel_write(MappedBacking &backing,
 		std::uint64_t frame_offset, std::uint64_t in_page,
-		std::uint64_t length) noexcept;
+		std::uint64_t length, const GenerationState *watched = nullptr,
+		std::uint64_t watched_page = 0) noexcept;
 	/* The generation's flush serial; see walk. */
 	[[nodiscard]] static std::uint64_t flush_serial(
 		const GenerationState &state) noexcept;

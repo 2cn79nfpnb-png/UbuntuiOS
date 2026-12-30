@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "cpu/jit_memory_status.hpp"
 #include "guest_statistics.hpp"
 #include "platform/camera_presentation.hpp"
 #include "platform/camera_still_failure.hpp"
@@ -22,8 +23,10 @@ namespace uml::runtime {
  * end overwrites that with the end: the run's own return, a guest kernel
  * panic or other kernel crash (darwin_uml_abort), an exit the kernel drives
  * (darwin_uml_exit), a hibernated guest whose RAM cannot be restored, a resume
- * that finds a guest disk changed (failed), and any exit() of the process
- * while the guest runs. A record still "running" at the next launch therefore
+ * that finds a guest disk changed (failed), a fault of the host's own code
+ * (record_host_signal), a guest that kept restarting until the loop guard
+ * stopped it (end_session_restart_loop), and any exit() of the process while
+ * the guest runs. A record still "running" at the next launch therefore
  * says that something outside the process ended it, without letting it run
  * another instruction: a SIGKILL from the system, such as a memory-limit end,
  * or from the person.
@@ -85,7 +88,33 @@ namespace uml::runtime {
  * of the older history covers the memory_history_older_stride checkpoints it
  * stands for, so that nothing between two older rows goes unseen. A figure
  * whose source has nothing to say is "-". The reader runs at the checkpoint
- * alone: nothing runs per frame but the device's count of its flushes.
+ * alone: nothing runs per frame but the device's count of its flushes. The
+ * reader also gives the slot's "jit-links unlinked-hits N recycles M" line:
+ * since the session began, the AArch32 JIT's warm entries into blocks that a
+ * full table of direct links left unlinked, and the caches it recycled for
+ * them (platform/jit_link_figures.hpp). Once the host's sound output or audio
+ * session has done something, the reader gives the slot's "sound" line too:
+ * whether another app's audio wanted the session and whether one was heard,
+ * the last interruption and whether its end advised resuming, what each of the
+ * guest's playback streams does at the output (interrupted and waiting among
+ * the states) and since when, and the last call the audio session refused with
+ * its error code, category and mode; ages in seconds, "-" for what never
+ * happened, and no name of an app or of a device (platform/audio_figures.hpp).
+ * The line takes session_sound_line_bytes, padded with spaces, and a change of
+ * what it says rewrites it where it stands, without waiting for a checkpoint.
+ *
+ * With the x86-64 JIT, a row ends in what it made and lost: the units it
+ * translated and the units it placed from its translated code store (memory
+ * or files), in thousands rounded up, the address spaces it dropped to take
+ * another, the segments its code pools gave up, the address spaces whose
+ * whole translation it lost otherwise, the pages it kept translated where it
+ * could drop only those that may have changed, in thousands rounded up, and
+ * the milliseconds of vCPU time in making and placing ("-" for these without
+ * that JIT, and for the time without a store). Where the run has a plan, the
+ * line "jit-plan vcpus N spaces N pool-kib N store-kib N region-mib N" says at
+ * what sizes: the vCPUs the budget covers, the address spaces each keeps, the
+ * size of a vCPU's code pool, the translated store and the executable region
+ * (platform/x86_jit_figures.hpp).
  *
  * Everything that runs at an end only formats into static storage and makes
  * system calls: it takes no lock and allocates nothing, so a panic, a signal
@@ -93,10 +122,12 @@ namespace uml::runtime {
  *
  * The file is text of a fixed layout and of a size it never exceeds
  * (session_record_max_bytes), whatever the session does: the memory slot, the
- * stall slot, the network slot, the storage slot, the camera slot, then the state with the
- * kernel output it quotes. Each part is rewritten in place by its own writer,
- * so none grows with the session's length. The stall slot is the stall
- * watch's (runtime/stall_record.hpp). The network slot holds the counts of the
+ * stall slot, the network slot, the storage slot, the camera slot, the graphics
+ * slot, then the state with the kernel output it quotes. Each part is rewritten
+ * in place by its own writer, so none grows with the session's length. The stall
+ * slot is the stall watch's (runtime/stall_record.hpp), and the graphics slot
+ * the graphics wait watch's (runtime/graphics_wait_record.hpp). The network
+ * slot holds the counts of the
  * guest's user network (set_network_counts_reader) and whether the application
  * showed its notice that iOS denies it the network (set_network_notice):
  * numbers and words only, never an address, a port or a name. The storage slot
@@ -108,7 +139,8 @@ namespace uml::runtime {
  * asked for, resolved and encoded, the photo output's orientation compensation
  * and the framework's error as a domain word and a code, never a name or a
  * message; it stays blank until the first one. The first line names
- * the layout: "uml-session 8" has the camera slot between the storage slot and
+ * the layout: "uml-session 9" has the graphics slot between the camera slot and
+ * the state; "uml-session 8" has the camera slot between the storage slot and
  * the state; "uml-session 7" has the storage slot between the network slot
  * and the state; "uml-session 6" has the history rows described above in a
  * memory slot of 8 KiB; "uml-session 5" has the network slot between the
@@ -119,20 +151,26 @@ namespace uml::runtime {
 inline constexpr unsigned memory_checkpoint_interval_ms = 2000;
 /* The bytes of the memory slot at the start of the file, of the stall slot
  * after it, of the network slot after that, of the storage slot, of the camera
- * slot, and where the session's state begins. */
+ * slot, of the graphics slot, and where the session's state begins. */
 inline constexpr std::size_t session_memory_slot_bytes = 8192;
+/* The bytes the memory slot's "sound" line always takes, its newline
+ * included. */
+inline constexpr std::size_t session_sound_line_bytes = 224;
 inline constexpr std::size_t session_stall_slot_bytes = 4096;
 inline constexpr std::size_t session_network_slot_bytes = 512;
 inline constexpr std::size_t session_storage_slot_bytes = 256;
 inline constexpr std::size_t session_camera_slot_bytes = 1024;
+inline constexpr std::size_t session_graphics_slot_bytes = 16384;
 inline constexpr std::size_t session_network_offset =
 	session_memory_slot_bytes + session_stall_slot_bytes;
 inline constexpr std::size_t session_storage_offset =
 	session_network_offset + session_network_slot_bytes;
 inline constexpr std::size_t session_camera_offset =
 	session_storage_offset + session_storage_slot_bytes;
-inline constexpr std::size_t session_state_offset =
+inline constexpr std::size_t session_graphics_offset =
 	session_camera_offset + session_camera_slot_bytes;
+inline constexpr std::size_t session_state_offset =
+	session_graphics_offset + session_graphics_slot_bytes;
 /* The kernel output the state quotes, and the most the state ever takes: its
  * lines, a message and that output, which is the boot's own. Once the ring has
  * dropped output of that boot the state quotes it from its first complete
@@ -323,6 +361,7 @@ enum class SessionEnd : std::uint8_t {
 	hibernation_restore_failed,
 	process_exit,
 	host_fault,
+	restart_loop,
 };
 
 /* The record's word for `end`. */
@@ -345,6 +384,25 @@ bool begin_session_record(std::string_view path,
  * status. The first end of a session wins; a later one changes nothing. */
 void end_session_record(SessionEnd end, int status,
 	std::string_view message = {}) noexcept;
+
+/* The run loop's guard stopped a guest that kept restarting early: the record
+ * of its last boot, which ended "restarted" because that boot asked for one,
+ * says "restart-loop" instead, with the loop's own `status` and `message`.
+ * Only the record of a session that ended restarted changes, once: a stop, a
+ * failure or any other end, and a record that is open, stay as they are. The
+ * kernel output and the boot's facts are those of the last boot. */
+void end_session_restart_loop(int status, std::string_view message = {})
+	noexcept;
+
+/* A fault of the host's own code ends the process: records host_fault with
+ * the signal as the status and "signal=N pc=0x... address=0x..." as the
+ * message, unless the session has ended or a crash is recorded already (the
+ * guest kernel's own report of a fault on a host thread says the same). It
+ * only formats into static storage and makes system calls, so a signal
+ * handler may call it; device/guest_end/host_fault.hpp's observer is the
+ * way a launcher hands it the fault. */
+void record_host_signal(int signal, std::uintptr_t program_counter,
+	std::uintptr_t address) noexcept;
 
 /* The guest kernel crashed and the process is about to abort: records a
  * guest_panic with the kernel's panic message when its output carries one,
@@ -386,6 +444,32 @@ enum class BootRamdisk : std::uint8_t {
  * report its boot, say none. Any thread. */
 void set_session_boot_ramdisk(BootRamdisk ramdisk) noexcept;
 
+/* Whether the state carries text that the guest or a library wrote. Off, a
+ * state holds neither the kernel's output nor the text of its panic, a panic
+ * names its thread with a fixed word, a host fault keeps only its signal and
+ * register values (checked as numbers, since the output they are read from is
+ * shared with the console), and the loader's reason for a kernel it refused
+ * is replaced by a fixed one. The state still says how the session ended. A
+ * host turns it off for a guest whose console names the programs it runs. On
+ * until it is set. Set it before each run; any thread. */
+void set_session_console_quoted(bool quoted) noexcept;
+
+/* What the host's request for the JIT ended with for the boot that begins:
+ * any status but ready says that the boot runs on gadgets instead, and why
+ * (the state's "jit-fallback" line). Ready, the default, says nothing: also a
+ * boot that did not ask for the JIT. Set it before each run; any thread. */
+void set_session_jit_fallback(uml::cpu::JitMemoryStatus status) noexcept;
+
+/* The loader's reason for a kernel that did not run ("UML ELF: ..."), kept
+ * for the end of the run that refused it: the loader, which returns a bare
+ * status, says it here as it says it on stderr. An empty text forgets the
+ * reason; the loader forgets it as a load begins. Any thread but a signal
+ * handler. */
+void note_loader_failure(std::string_view message) noexcept;
+
+/* The reason `note_loader_failure` kept since the last load began, or empty. */
+[[nodiscard]] std::string_view loader_failure_message() noexcept;
+
 /* Whether a session is writing to a record file. */
 [[nodiscard]] bool session_record_open() noexcept;
 
@@ -394,6 +478,9 @@ void set_session_boot_ramdisk(BootRamdisk ramdisk) noexcept;
  * thread; it takes no lock, allocates nothing and does nothing without an
  * open session. */
 void write_session_stall_slot(std::string_view slot) noexcept;
+
+/* The same for the graphics slot, of session_graphics_slot_bytes. */
+void write_session_graphics_slot(std::string_view slot) noexcept;
 
 /* The loader's resolution of the kernel's write import. */
 ssize_t kernel_write(int descriptor, const void *buffer, std::size_t length)

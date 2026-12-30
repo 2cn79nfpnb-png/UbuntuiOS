@@ -5,6 +5,7 @@
 #include "platform/host_topology.hpp"
 #include "runtime/guest_memory_budget.hpp"
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <limits>
@@ -13,6 +14,7 @@
 #include <utility>
 
 #include "guest_console.hpp"
+#include "guest_writeback.hpp"
 #include "ubd_path.hpp"
 
 namespace uml::emulator {
@@ -26,6 +28,10 @@ constexpr std::string_view gadget_cache_budget_prefix{
 constexpr std::string_view guest_hibernation_prefix{"--guest-hibernation="};
 constexpr std::string_view memory_limit_prefix{"--memory-limit="};
 constexpr std::string_view session_record_prefix{"--session-record="};
+constexpr std::string_view x86_code_cache_prefix{"--x86-code-cache="};
+constexpr std::string_view x86_code_cache_key_prefix{"--x86-code-cache-key-fd="};
+constexpr std::string_view jit_device_prefix{"--jit-device="};
+constexpr std::string_view execution_engine_prefix{"--execution-engine="};
 namespace {
 
 [[nodiscard]] bool has_argument(
@@ -42,6 +48,89 @@ namespace {
 	return std::ranges::any_of(arguments, [&](const auto &argument) {
 		return argument.starts_with(prefix);
 	});
+}
+
+/* The descriptor a key option names, above the standard streams, or -1. */
+[[nodiscard]] int key_descriptor(std::string_view argument) noexcept
+{
+	const auto text = argument.substr(x86_code_cache_key_prefix.size());
+	const auto *end = text.data() + text.size();
+	int result{-1};
+	const auto parsed = std::from_chars(text.data(), end, result);
+	return parsed.ec == std::errc{} && parsed.ptr == end && result >= 3 ?
+		result : -1;
+}
+
+/* What the kernel will make of the command line these arguments become. UML
+ * joins them with single spaces, and the kernel reads that line in words
+ * (next_arg in kernel/params.c): a word ends at a space outside double
+ * quotes, a leading quote opens a quoted word, and a word that is exactly
+ * `--` ends the kernel's own arguments, the rest being init's. An argument
+ * may therefore hold several words, a word may span arguments, and the words
+ * after `--` are not the kernel's. The first argument is the program name. */
+struct KernelCommandLine final {
+	/* The names of the kernel's words, quotes removed, each with `/`
+	 * written as `.` since a sysctl is named with either. */
+	std::vector<std::string> names;
+	/* The argument the standalone `--` word starts in, when there is one. */
+	std::optional<std::size_t> separator;
+};
+
+[[nodiscard]] KernelCommandLine read_kernel_command_line(
+	const std::vector<std::string> &arguments)
+{
+	KernelCommandLine kernel;
+	std::string line;
+	std::vector<std::size_t> starts;
+	for (std::size_t index = 1; index < arguments.size(); ++index) {
+		if (index != 1)
+			line.push_back(' ');
+		starts.push_back(line.size());
+		line += arguments[index];
+	}
+	const auto is_space = [](char character) {
+		return std::isspace(static_cast<unsigned char>(character)) != 0;
+	};
+	std::size_t at = 0;
+	while (at < line.size()) {
+		if (is_space(line[at])) {
+			++at;
+			continue;
+		}
+		const std::size_t word = at;
+		bool in_quote = false;
+		bool quoted = false;
+		if (line[at] == '"') {
+			++at;
+			in_quote = true;
+			quoted = true;
+		}
+		const std::size_t begin = at;
+		std::size_t equals = std::string::npos;
+		for (; at < line.size(); ++at) {
+			if (is_space(line[at]) && !in_quote)
+				break;
+			if (equals == std::string::npos && at != begin &&
+			    line[at] == '=')
+				equals = at;
+			if (line[at] == '"')
+				in_quote = !in_quote;
+		}
+		std::size_t end = equals == std::string::npos ? at : equals;
+		if (equals == std::string::npos && quoted && end > begin &&
+		    line[end - 1] == '"')
+			--end;
+		std::string name = line.substr(begin, end - begin);
+		if (equals == std::string::npos && name == "--") {
+			const auto element = std::upper_bound(
+				starts.begin(), starts.end(), word) - starts.begin();
+			kernel.separator = static_cast<std::size_t>(element);
+			return kernel;
+		}
+		std::ranges::replace(name, '/', '.');
+		kernel.names.push_back(std::move(name));
+	}
+	return kernel;
 }
 
 /* The guest's own memory size and CPU count, read from the kernel arguments
@@ -292,12 +381,32 @@ unsigned default_application_guest_cpu_count() noexcept
 }
 
 unsigned launch_guest_cpu_count(
-	const std::vector<std::string> &arguments) noexcept
+	const std::vector<std::string> &arguments,
+	bool reproduces_a_device) noexcept
 {
 	for (const auto &argument : arguments)
 		if (argument.starts_with("ncpus="))
 			return guest_cpu_count(arguments);
-	return default_application_guest_cpu_count();
+	const auto host = default_application_guest_cpu_count();
+	if (!reproduces_a_device)
+		return host;
+	/* The engine and the device the last statement of each names; the
+	 * x86-64 product's engine is the gadgets unless stated. */
+	std::string_view engine;
+	const auto *device = &::uml::runtime::x86_jit_device::default_device;
+	for (std::size_t index = 0; index < arguments.size(); ++index) {
+		const std::string_view argument{arguments[index]};
+		if (argument.starts_with(execution_engine_prefix))
+			engine = argument.substr(execution_engine_prefix.size());
+		else if (argument == "--execution-engine" &&
+			 index + 1 < arguments.size())
+			engine = arguments[++index];
+		else if (argument.starts_with(jit_device_prefix))
+			if (const auto *named = ::uml::runtime::x86_jit_device::find(
+				    argument.substr(jit_device_prefix.size())))
+				device = named;
+	}
+	return engine == "jit" ? std::min(device->vcpus, host) : host;
 }
 
 std::size_t configured_guest_memory_bytes(
@@ -311,22 +420,34 @@ std::size_t configured_guest_memory_bytes(
 	return bytes;
 }
 
+int maximum_appended_arguments() noexcept
+{
+	/* ubd0c, root, rootfstype, two consoles, mem, umid, uml_dir and, on the
+	 * macOS x86-64 slice, cgroup.memory, plus the write-back policy's. */
+	constexpr int fixed = 9;
+	return fixed +
+		static_cast<int>(::uml::block::guest_writeback_arguments.size());
+}
+
+bool argument_count_fits(int argc) noexcept
+{
+	return argc >= 0 &&
+		argc <= std::numeric_limits<int>::max() - maximum_appended_arguments();
+}
+
 EmulatorOptions prepare_emulator_options(
-	int argc, const char *const argv[], std::string_view rootfs)
+	int argc, const char *const argv[], std::string_view rootfs,
+	bool reproduces_a_device)
 {
 	EmulatorOptions prepared;
-	/* Policy can append at most nine kernel arguments. Keep the final argc
-	 * representable by the fixed-width kernel entry ABI before allocating or
-	 * inspecting a caller-supplied vector. */
-	constexpr int maximum_appended_arguments = 9;
-	if (argc < 0 ||
-	    argc > std::numeric_limits<int>::max() - maximum_appended_arguments ||
-	    (argc != 0 && argv == nullptr)) {
+	/* Keep the final argc representable by the fixed-width kernel entry ABI
+	 * before allocating or inspecting a caller-supplied vector. */
+	if (!argument_count_fits(argc) || (argc != 0 && argv == nullptr)) {
 		prepared.valid = false;
 		return prepared;
 	}
 	prepared.arguments.reserve(static_cast<std::size_t>(argc) +
-		static_cast<std::size_t>(maximum_appended_arguments));
+		static_cast<std::size_t>(maximum_appended_arguments()));
 	for (int index = 0; index < argc; ++index) {
 		if (argv[index] == nullptr) {
 			prepared.valid = false;
@@ -410,6 +531,15 @@ EmulatorOptions prepare_emulator_options(
 			}
 			continue;
 		}
+		if (argument.starts_with(jit_device_prefix)) {
+			prepared.jit_device = ::uml::runtime::x86_jit_device::find(
+				argument.substr(jit_device_prefix.size()));
+			if (prepared.jit_device == nullptr) {
+				prepared.valid = false;
+				return prepared;
+			}
+			continue;
+		}
 		if (argument.starts_with(memory_limit_prefix)) {
 			const std::string quantity{argument.substr(
 				memory_limit_prefix.size())};
@@ -426,6 +556,24 @@ EmulatorOptions prepare_emulator_options(
 			prepared.session_record_path =
 				argument.substr(session_record_prefix.size());
 			if (prepared.session_record_path.empty()) {
+				prepared.valid = false;
+				return prepared;
+			}
+			continue;
+		}
+		if (argument.starts_with(x86_code_cache_prefix)) {
+			prepared.x86_code_cache_path =
+				argument.substr(x86_code_cache_prefix.size());
+			if (!prepared.x86_code_cache_path.starts_with('/')) {
+				prepared.valid = false;
+				return prepared;
+			}
+			continue;
+		}
+		if (argument.starts_with(x86_code_cache_key_prefix)) {
+			prepared.x86_code_cache_key_fd =
+				key_descriptor(std::string_view{argument});
+			if (prepared.x86_code_cache_key_fd < 0) {
 				prepared.valid = false;
 				return prepared;
 			}
@@ -470,6 +618,10 @@ EmulatorOptions prepare_emulator_options(
 		}
 		prepared.arguments.emplace_back(argument);
 	}
+	if (prepared.x86_code_cache_path.empty() != (prepared.x86_code_cache_key_fd < 0)) {
+		prepared.valid = false;
+		return prepared;
+	}
 	if (prepared.arguments.empty())
 		prepared.arguments.emplace_back("uml-darwin");
 	if (informational(prepared.arguments)) {
@@ -509,6 +661,21 @@ EmulatorOptions prepare_emulator_options(
 			prepared.host_console_directory = true;
 		prepared.arguments.push_back(std::move(argument));
 	}
+	// Every guest writes its dirty pages back soon, since an abrupt end of the
+	// application loses what is still in the page cache (guest_writeback.hpp).
+	// A caller names a key in the kernel's words, not in whole arguments, and
+	// the default goes among the kernel's own words, ahead of a `--`.
+	for (const auto &argument : ::uml::block::guest_writeback_arguments) {
+		std::string name{argument.key.substr(0, argument.key.size() - 1U)};
+		std::ranges::replace(name, '/', '.');
+		const auto kernel = read_kernel_command_line(prepared.arguments);
+		if (std::ranges::find(kernel.names, name) != kernel.names.end())
+			continue;
+		const auto place = kernel.separator.value_or(prepared.arguments.size());
+		prepared.arguments.insert(
+			prepared.arguments.begin() + static_cast<std::ptrdiff_t>(place),
+			std::string{argument.key} + std::string{argument.value});
+	}
 #if DARWIN_UML_X86_64_USERSPACE_ONLY
 	/* The compatibility slice does not support object-cgroup charging of
 	 * kernel allocations. Keep ordinary userspace memory accounting enabled,
@@ -523,18 +690,43 @@ EmulatorOptions prepare_emulator_options(
 		/* Under a process limit (--memory-limit=, the variable or the
 		 * host's own) the JIT's cache is the gadget cache's budget, the
 		 * one the GPU budget counts and the iOS runtime passes
-		 * (runtime::jit_cache_budget_for). The limit is read as the run
-		 * will see it: the run publishes the option after this. */
+		 * (runtime::jit_cache_budget_for), and the x86-64 runtime's own
+		 * step above it. The limit is read as the run will see it: the
+		 * run publishes the option after this. */
 		const auto limit = static_cast<std::size_t>(
 			::uml::platform::prospective_process_memory_limit_bytes(
 				prepared.memory_limit_bytes));
-		prepared.jit_cache_budget = limit == 0 ?
-			prepared.guest_memory_bytes / 2U :
-			::uml::runtime::guest_memory::gadget_cache_budget(
-				prepared.guest_memory_bytes, limit,
-				prepared.guest_cpus);
+		if (prepared.jit_device != nullptr ||
+		    (reproduces_a_device &&
+			    prepared.engine == ::uml::runtime::ExecutionEngine::jit)) {
+			prepared.jit_cache_budget =
+				::uml::runtime::x86_jit_device::cache_budget(
+					prepared.guest_memory_bytes,
+					prepared.jit_device, limit,
+					prepared.guest_cpus);
+		} else {
+			prepared.jit_cache_budget = limit == 0 ?
+				prepared.guest_memory_bytes / 2U :
+				::uml::runtime::guest_memory::jit_cache_budget(
+					prepared.guest_memory_bytes, limit,
+					prepared.guest_cpus,
+					DARWIN_UML_X86_64_USERSPACE_ONLY != 0 &&
+						DARWIN_UML_X86_64_JIT != 0);
+		}
 	}
 	return prepared;
+}
+
+int x86_code_cache_key_descriptor(int argc, const char *const argv[]) noexcept
+{
+	int result{-1};
+	for (int index = 0; index < argc; ++index) {
+		const std::string_view argument{
+			argv[index] == nullptr ? "" : argv[index]};
+		if (argument.starts_with(x86_code_cache_key_prefix))
+			result = key_descriptor(argument);
+	}
+	return result;
 }
 
 } // namespace uml::emulator

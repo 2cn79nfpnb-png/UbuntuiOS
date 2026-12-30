@@ -30,40 +30,14 @@ nonisolated struct SendFeedbackInformation: Equatable, Sendable {
         var restarts: Int
     }
 
-    /// The Bluetooth switch and the access iOS gives it, for the build and the
-    /// release that offer Bluetooth.
-    struct Bluetooth: Equatable, Sendable {
-        /// The person's stored choice.
-        var switchOn: Bool
-        var access: BluetoothAccess
-
-        /// nil where there is nothing to say: no virtual machine yet, a build
-        /// or a release that does not offer Bluetooth, and a device that has
-        /// none (the Simulator).
-        init?(switchOn: Bool?, offered: Bool, access: BluetoothAccess) {
-            guard let switchOn, offered, access != .unavailable else { return nil }
-            self.switchOn = switchOn
-            self.access = access
-        }
-
-        var line: String {
-            guard switchOn else { return "Bluetooth: off" }
-            let words: String
-            switch access {
-            case .allowed: words = "allowed"
-            case .denied: words = "not allowed"
-            case .restricted: words = "restricted"
-            case .notDetermined, .unavailable: words = "not asked"
-            }
-            return "Bluetooth: on, iOS access \(words)"
-        }
-    }
-
     var appVersion: String
     var build: String
     var configuration: String
     /// How the person said Andarium was installed; nil when they did not say.
     var installMethod: SendFeedbackInstallMethod?
+    /// The install source the build states itself, which the line says in place of `installMethod`; nil
+    /// for a build that asks the person.
+    var installChannel: String?
     /// The hardware's machine identifier ("iPhone18,1"); the Mac's model for
     /// an iPad app on a Mac; nil or empty when it cannot be read.
     var deviceModel: String?
@@ -87,8 +61,6 @@ nonisolated struct SendFeedbackInformation: Equatable, Sendable {
     /// Settings' "When hot": on limits the frame rate while the device is hot,
     /// off tells Android nothing of the heat.
     var heatLimitOn = true
-    /// nil where the build, the release or the device offers no Bluetooth: no line.
-    var bluetooth: Bluetooth?
 
     /// The device line's value: never empty, and never an iPhone's identifier
     /// for a Mac. What is known is said when the model is not.
@@ -105,15 +77,15 @@ nonisolated struct SendFeedbackInformation: Equatable, Sendable {
     var lines: [String] {
         var lines = [
             "App: Andarium \(appVersion) (\(build)), \(configuration)",
-            SendFeedbackInstallMethod.line(for: installMethod),
+            SendFeedbackInstallMethod.line(for: installMethod, channel: installChannel),
             "Device: \(deviceText)",
             "iOS: \(systemVersion)",
             "Language: \(language)",
         ]
         if let machine = virtualMachine {
-            var line = "Virtual machine: \(Formats.vcpus(machine.vcpus)), \(Formats.size(mib: machine.memoryMiB)) memory"
+            var line = "Virtual machine: \(Formats.vcpus(machine.vcpus)), \(Formats.size(mib: machine.memoryMiB, in: nil)) memory"
             line += ", display \(machine.display)"
-            if let graphics = machine.graphicsMiB { line += ", graphics memory about \(Formats.size(mib: graphics))" }
+            if let graphics = machine.graphicsMiB { line += ", graphics memory about \(Formats.size(mib: graphics, in: nil))" }
             lines.append(line)
         } else {
             lines.append("Virtual machine: not created")
@@ -125,11 +97,10 @@ nonisolated struct SendFeedbackInformation: Equatable, Sendable {
             if boot.restarts > 0 { line += ", restarted \(boot.restarts) time\(boot.restarts == 1 ? "" : "s")" }
             lines.append(line)
         }
-        lines.append("Free space: \(Formats.size(bytes: freeSpaceBytes))")
+        lines.append("Free space: \(Formats.size(bytes: freeSpaceBytes, in: nil))")
         lines.append(memoryEntitlements.reportLine)
         lines.append("Thermal state: \(thermalState)")
         lines.append("Frame rate limit when hot: \(HeatLimitWords.state(isOn: heatLimitOn))")
-        if let bluetooth { lines.append(bluetooth.line) }
         return lines.map(Self.oneLine)
     }
 

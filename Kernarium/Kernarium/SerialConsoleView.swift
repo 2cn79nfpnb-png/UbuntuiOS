@@ -102,7 +102,7 @@ final class SerialConsoleController: ObservableObject {
     }
 
     func makeTerminalView() -> TerminalView {
-        let view = TerminalView(frame: .zero)
+        let view = SerialConsoleTerminalView(frame: .zero)
         attach(view)
         return view
     }
@@ -171,6 +171,24 @@ extension SerialConsoleController: TerminalSurfaceOpenURLDelegate {
     func terminalDidRequestOpenURL(_: String, kind _: TerminalOpenURLKind) {}
 }
 
+/// The console's terminal. Ghostty's touch menus offer to open a link under
+/// the finger; the console opens none, so the menus do not offer it.
+final class SerialConsoleTerminalView: TerminalView {
+    override func touchMenuItems(for context: TerminalTouchMenuContext) -> [UIMenuElement] {
+        Self.withoutOpenLink(super.touchMenuItems(for: context))
+    }
+
+    override func touchSelectionMenuItems(
+        for context: TerminalTouchSelectionMenuContext
+    ) -> [UIMenuElement] {
+        Self.withoutOpenLink(super.touchSelectionMenuItems(for: context))
+    }
+
+    private static func withoutOpenLink(_ items: [UIMenuElement]) -> [UIMenuElement] {
+        items.filter { ($0 as? UIAction)?.identifier.rawValue != "terminal.openLink" }
+    }
+}
+
 extension SerialConsoleController: TerminalSurfaceFocusDelegate {
     /// Focus is the console's keyboard: the application's keyboard button
     /// follows it, and the console makes room for keyboard UI only while it
@@ -201,9 +219,8 @@ enum SerialConsoleKeyboardInset {
         obstructions: [CGRect]
     ) -> CGFloat {
         let tops = obstructions.filter { frame in
-            !frame.isNull && !frame.isEmpty &&
-                frame.maxY >= screen.maxY - 1 &&
-                frame.minX < host.maxX && frame.maxX > host.minX
+            !frame.isNull && !frame.isEmpty && frame.maxY >= screen.maxY - 1 && frame.minX < host.maxX
+                && frame.maxX > host.minX
         }.map(\.minY)
         guard let top = tops.min() else { return 0 }
         return min(max(0, host.maxY - top), host.height)
@@ -286,7 +303,8 @@ final class SerialConsoleHostView: UIView {
             obstructions.append(keyboardFrame)
         }
         if let bar = terminal.inputAccessoryView,
-           bar.window != nil, !bar.isHidden {
+            bar.window != nil, !bar.isHidden
+        {
             obstructions.append(bar.convert(bar.bounds, to: space))
         }
         return SerialConsoleKeyboardInset.bottomInset(

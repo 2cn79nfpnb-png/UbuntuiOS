@@ -2,6 +2,7 @@
 
 #include "deferred_fences.hpp"
 #include "fence_deadline.hpp"
+#include "platform/graphics_wait_figures.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -41,7 +42,8 @@ namespace {
 
 } // namespace
 
-DeferredFences::DeferredFences()
+DeferredFences::DeferredFences(Clock::duration window)
+    : window_(window)
 {
     pending_.reserve(protocol::maximumVirtqueueSize);
     completions_.reserve(protocol::maximumVirtqueueSize);
@@ -51,6 +53,42 @@ bool DeferredFences::full() const noexcept
 {
     return pending_.size() + completions_.size() >=
         protocol::maximumVirtqueueSize;
+}
+
+std::size_t DeferredFences::busyCount(std::uint32_t contextId) const noexcept
+{
+    return static_cast<std::size_t>(std::count_if(
+        pending_.begin(),
+        pending_.end(),
+        [contextId](const Pending& pending) {
+            return !pending.answered && !pending.fence.venus &&
+                pending.fence.contextId == contextId;
+        }));
+}
+
+bool DeferredFences::holdsFenceOn(const DeferredFence& timeline) const noexcept
+{
+    if (!timeline.ownTimeline)
+        return deviceTimeline_ != 0;
+    return std::any_of(
+        pending_.begin(), pending_.end(), [&timeline](const Pending& pending) {
+            return pending.fence.ownTimeline &&
+                pending.fence.contextId == timeline.contextId &&
+                pending.fence.ringIndex == timeline.ringIndex;
+        });
+}
+
+bool DeferredFences::heldBeforeOnRing(std::size_t index) const noexcept
+{
+    const auto& fence = pending_[index].fence;
+    for (std::size_t earlier = 0; earlier < index; ++earlier) {
+        const auto& other = pending_[earlier].fence;
+        if (other.ownTimeline && other.contextId == fence.contextId &&
+            other.ringIndex == fence.ringIndex) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void DeferredFences::reserveDefer()
@@ -77,22 +115,71 @@ void DeferredFences::defer(
         ringHasStoppedRetiring(escapesForRing(fence).consecutive);
     if (pending_.empty())
         lastLook_ = now;
+    gating_ += fence.queueIndependent() ? 0 : 1;
+    deviceTimeline_ += fence.ownTimeline ? 0 : 1;
     pending_.push_back(Pending {
         .requestId = requestId,
         .response = std::move(response),
         .fence = fence,
-        .deadline = deadRing ? now : now + maximumFenceWait,
+        .deadline = deadRing ? now : now + window_,
         .commandType = requestHeader.type,
         .orderingReleased = deadRing,
+        .sinceNs = figures_ != nullptr ? figures_->now() : 0,
     });
     busyPolls_ = 0;
+    publish();
+}
+
+void DeferredFences::deferAnswered(
+    std::uint64_t requestId,
+    const protocol::GpuControlHeader& requestHeader,
+    std::vector<std::uint8_t> response,
+    const DeferredFence& timeline,
+    Clock::time_point now)
+{
+    if (full())
+        throw std::runtime_error("invalid deferred GPU fence");
+    if (pending_.empty())
+        lastLook_ = now;
+    DeferredFence fence = timeline;
+    fence.cookie = 0;
+    fence.venus = false;
+    gating_ += fence.queueIndependent() ? 0 : 1;
+    deviceTimeline_ += fence.ownTimeline ? 0 : 1;
+    pending_.push_back(Pending {
+        .requestId = requestId,
+        .response = std::move(response),
+        .fence = fence,
+        .deadline = now,
+        .commandType = requestHeader.type,
+        .answered = true,
+        .sinceNs = figures_ != nullptr ? figures_->now() : 0,
+    });
+    busyPolls_ = 0;
+    publish();
 }
 
 void DeferredFences::forgetContext(std::uint32_t contextId)
 {
     std::size_t completed = 0;
+    /* A fence on the device's timeline that stays held ahead of the next one
+     * of this context's. */
+    bool deviceTimelineAhead = false;
     for (std::size_t index = 0; index < pending_.size();) {
-        if (pending_[index].fence.contextId != contextId) {
+        auto& entry = pending_[index];
+        if (entry.fence.contextId != contextId) {
+            deviceTimelineAhead = deviceTimelineAhead || !entry.fence.ownTimeline;
+            ++index;
+            continue;
+        }
+        if (!entry.fence.ownTimeline && deviceTimelineAhead) {
+            /* The wire answers the device's timeline in order: the context
+             * is gone, so nothing is left to ask the renderer, but its answer
+             * still goes after the older ones. */
+            entry.answered = true;
+            entry.relaxing = false;
+            entry.fence.cookie = 0;
+            entry.fence.venus = false;
             ++index;
             continue;
         }
@@ -102,9 +189,16 @@ void DeferredFences::forgetContext(std::uint32_t contextId)
     std::erase_if(ringEscapes_, [contextId](const RingEscapes& escapes) {
         return escapes.contextId == contextId;
     });
-    if (pending_.empty())
-        orderingRelaxed_ = false;
+    orderingRelaxed_ = std::any_of(
+        pending_.begin(), pending_.end(), [](const Pending& pending) {
+            return pending.relaxing;
+        });
     if (completed != 0) {
+        if (figures_ != nullptr) {
+            figures_->noteRetirement(
+                uml::platform::GraphicsRetirement::contextGone, completed);
+        }
+        publish();
         busyPolls_ = 0;
         std::fprintf(
             stderr,
@@ -126,6 +220,11 @@ std::size_t DeferredFences::completeAll()
     orderingRelaxed_ = false;
     busyPolls_ = 0;
     if (completed != 0) {
+        if (figures_ != nullptr) {
+            figures_->noteRetirement(
+                uml::platform::GraphicsRetirement::gateClosed, completed);
+        }
+        publish();
         std::fprintf(
             stderr,
             "GPU request gate closed with %zu fences pending and the host's "
@@ -151,11 +250,18 @@ bool DeferredFences::settle(
             return false;
         if (action == OverdueFenceAction::releaseOrdering) {
             pending.orderingReleased = true;
+            pending.relaxing = true;
             orderingRelaxed_ = true;
+            if (figures_ != nullptr) {
+                figures_->noteRetirement(
+                    uml::platform::GraphicsRetirement::relaxed);
+            }
             reportOverdueFence(pending, "releasing queue ordering");
-            pending.deadline = now + maximumFenceWait;
+            pending.deadline = now + window_;
             return false;
         }
+        if (figures_ != nullptr)
+            figures_->noteRetirement(uml::platform::GraphicsRetirement::forced);
         if (!stopped) {
             reportOverdueFence(pending, "retiring without the renderer");
             ++escapes.consecutive;
@@ -175,6 +281,10 @@ bool DeferredFences::settle(
                 pending.fence.ringIndex);
         }
         escapes.consecutive = 0;
+        if (figures_ != nullptr) {
+            figures_->noteRetirement(
+                uml::platform::GraphicsRetirement::signalled);
+        }
     }
     complete(index);
     return true;
@@ -185,6 +295,8 @@ void DeferredFences::complete(std::size_t index)
     if (completions_.size() == protocol::maximumVirtqueueSize)
         throw std::runtime_error("GPU fence completion overflow");
     auto& pending = pending_[index];
+    gating_ -= pending.fence.queueIndependent() ? 0 : 1;
+    deviceTimeline_ -= pending.fence.ownTimeline ? 0 : 1;
     completions_.push_back(Completion {
         .requestId = pending.requestId,
         .response = std::move(pending.response),
@@ -206,9 +318,26 @@ void DeferredFences::clear() noexcept
     pending_.clear();
     completions_.clear();
     ringEscapes_.clear();
+    gating_ = 0;
+    deviceTimeline_ = 0;
     orderingRelaxed_ = false;
     busyPolls_ = 0;
     lastLook_ = {};
+    publish();
+}
+
+void DeferredFences::publish() const noexcept
+{
+    if (figures_ == nullptr)
+        return;
+    if (pending_.empty()) {
+        figures_->noteFences(0, 0, 0, 0, 0, 0);
+        return;
+    }
+    const auto& oldest = pending_.front();
+    figures_->noteFences(static_cast<std::uint32_t>(pending_.size()),
+        oldest.sinceNs, oldest.fence.contextId, oldest.fence.ringIndex,
+        oldest.commandType, oldest.polls);
 }
 
 DeferredFences::RingEscapes& DeferredFences::escapesForRing(

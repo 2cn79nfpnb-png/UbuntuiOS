@@ -72,6 +72,10 @@ public protocol PauseEffects: SpacePauseEffects {
     func flushGuest(until deadline: DispatchTime?)
     /// Writes the guest's storage back and suspends it.
     func quiesceGuest(reason: String, until deadline: DispatchTime?)
+    /// Settles the host's GPU and video work for the process the system is
+    /// about to end, for a guest that is suspended already. Waits until
+    /// `deadline`, or not at all when it is nil.
+    func settleHostForTermination(until deadline: DispatchTime?)
 }
 
 /// Whether the guest can be asked something over adb (`PauseController.guestCanBeAsked`),
@@ -147,6 +151,12 @@ public final class PauseController {
     /// or it runs behind its screen for media and no resume is under way. The
     /// media channel asks it for the media session while the media plays.
     public var guestCanBeAsked: Bool { machine.guestCanBeAsked }
+    /// Runs at every change of `guestCanBeAsked`, with the new value, whatever
+    /// input changed it: an edge, the end of the media's grace, a remote Play,
+    /// a resume that finishes. Whoever acts only while the guest can be asked
+    /// follows the value here and nowhere else; it is first read when that
+    /// one starts following.
+    public var onGuestCanBeAskedChanged: (@MainActor (Bool) -> Void)?
     /// `guestCanBeAsked`, as of the last step, readable off the main actor.
     public nonisolated let askability = GuestAskability()
     /// The guest run now under way. The media channel reads it before it
@@ -504,6 +514,7 @@ public final class PauseController {
         // key that follows leaves the screen off.
         if keyWaitingForThaw, case .didEnterBackground = input { sendWakeKey() }
         let wasAwake = machine.guestIsAwake
+        let couldBeAsked = machine.guestCanBeAsked
         let result = machine.handle(input, env: environment(for: input), at: now)
         var waited = false
         for effect in result {
@@ -518,6 +529,8 @@ public final class PauseController {
         // awake, and only that: one of an earlier run changes nothing, and a
         // guest that was awake already did not just wake.
         if case .resumeCompleted = input, !wasAwake, machine.guestIsAwake { onGuestAwake?() }
+        let canBeAsked = machine.guestCanBeAsked
+        if canBeAsked != couldBeAsked { onGuestCanBeAskedChanged?(canBeAsked) }
     }
 
     /// Returns whether it waited for the display.
@@ -569,6 +582,8 @@ public final class PauseController {
             effects.flushGuest(until: wait ? deadline : nil)
         case .quiesce(let reason, let wait):
             effects.quiesceGuest(reason: reason, until: wait ? deadline : nil)
+        case .settleHost(let wait):
+            effects.settleHostForTermination(until: wait ? deadline : nil)
         case .resumeGuest(let generation):
             effects.resumeGuest { [weak self] in self?.resumeFinished(generation) }
         case .wakeForSpaceRetry(let generation):

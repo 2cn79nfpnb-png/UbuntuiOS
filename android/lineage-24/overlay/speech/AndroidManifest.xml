@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="android.kernarium.speech">
+    <queries>
+        <package android:name="com.reecedunn.espeak" />
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+    <application android:label="iOS voices" android:allowBackup="false"
+        android:directBootAware="true" android:supportsRtl="true">
+        <service android:name=".SpeechService" android:exported="true"
+            android:directBootAware="true">
+            <intent-filter android:priority="-1">
+                <action android:name="android.intent.action.TTS_SERVICE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data android:name="android.speech.tts" android:resource="@xml/tts_engine" />
+        </service>
+        <!-- Settings' Text-to-speech page asks both before it lists the languages and plays a sample. -->
+        <activity android:name=".SpeechVoiceDataActivity" android:exported="true"
+            android:directBootAware="true" android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.speech.tts.engine.CHECK_TTS_DATA" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".SpeechSampleTextActivity" android:exported="true"
+            android:directBootAware="true" android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.speech.tts.engine.GET_SAMPLE_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <!-- The Settings theme also keeps the status bar icons dark over a light title bar. -->
+        <activity android:name=".SpeechAboutActivity" android:exported="true"
+            android:directBootAware="true"
+            android:theme="@android:style/Theme.DeviceDefault.Settings" />
+    </application>
+</manifest>

@@ -56,7 +56,7 @@ final class SendFeedbackModel {
     var form: SendFeedbackForm
     /// The tool the person installed Andarium with, as the picker shows it: the last one chosen on this
     /// device until another is, nil when none was. It goes into the mail's information block and is
-    /// never needed to send.
+    /// never needed to send. A build that states its own install source (`offersInstallChoice`) has none.
     private(set) var installMethod: SendFeedbackInstallMethod?
     private(set) var thumbnails: [UUID: UIImage] = [:]
     /// The overlay of a file that cannot be used where it is while it is copied;
@@ -106,7 +106,13 @@ final class SendFeedbackModel {
         folder = staging.makeFolder()
         scopes = SendFeedbackScopes(system: app.feedbackServices.files)
         form = SendFeedbackForm(mailAvailable: app.feedbackServices.canSendMail(), running: app.virtualMachineRuns)
-        installMethod = app.feedbackServices.installPreference.method
+        installMethod = app.feedbackServices.installChannel == nil ? app.feedbackServices.installPreference.method : nil
+    }
+
+    /// The sheet asks how Andarium was installed: not in a build that states the source itself, whose
+    /// mail says it whatever another build kept on the device.
+    var offersInstallChoice: Bool {
+        app.feedbackServices.installChannel == nil
     }
 
     deinit {
@@ -144,13 +150,14 @@ final class SendFeedbackModel {
         if form.sent, let mailedInformation { return mailedInformation }
         var information = app.feedbackInformation()
         information.installMethod = installMethod
+        information.installChannel = app.feedbackServices.installChannel
         return information
     }
 
     /// The person chose how Andarium was installed, or nothing: the block says it and the next sheet offers
     /// it again. Only the choice is kept on the device; nothing is asked of it before Send.
     func chooseInstallMethod(_ method: SendFeedbackInstallMethod?) {
-        guard !closed, !form.sent else { return }
+        guard !closed, !form.sent, offersInstallChoice else { return }
         installMethod = method
         app.feedbackServices.installPreference.keep(method)
     }
@@ -167,15 +174,18 @@ final class SendFeedbackModel {
 
     /// Opened during a start, the sheet attaches the start log by itself, once:
     /// the step, the time on the notice's clock, the kind of start and this
-    /// boot's output as the runtime's record quotes it. It is a row like the
+    /// boot's diagnostics and output. It is a row like the
     /// others; taking it out is remembered for this sheet, and it is not made
     /// again while the sheet is open, whatever the start does.
     func offerStartLog() {
         guard !startLogOffered else { return }
         startLogOffered = true
         guard !closed, case let .booting(kind) = app.phase, let boot = information.boot else { return }
+        let now = app.feedbackServices.now()
         let text = SendFeedbackStartLog.text(
-            step: boot.step, seconds: boot.seconds, kind: kind, restarts: boot.restarts, output: app.startOutput(),
+            step: boot.step, seconds: boot.seconds, kind: kind, restarts: boot.restarts,
+            stages: app.startTimeline?.seconds ?? [:], record: app.startSessionRecord(), now: now,
+            console: app.driver?.startConsoleOutput(),
             containers: app.diagnosticsContainers, identifiers: app.driver?.guestIdentifiers() ?? .none)
         do {
             // The mail names it by the moment it was made (`Kind.generatedFileName`), as it names the
@@ -184,7 +194,7 @@ final class SendFeedbackModel {
             try Data(text.utf8).write(to: url)
             form.attachments.add(
                 SendFeedbackAttachment(
-                    kind: .startLog, url: url, bytes: Self.size(of: url), madeAt: app.feedbackServices.now()))
+                    kind: .startLog, url: url, bytes: Self.size(of: url), madeAt: now))
         } catch {
             // The log helps; a sheet without it is as usable.
         }
@@ -243,33 +253,37 @@ final class SendFeedbackModel {
 
     // MARK: Screenshot
 
-    /// The screenshot being written, until it ends: the picture is encoded and saved off the main thread.
+    /// The screenshot being taken and written, until it ends: the runtime makes the picture, and it is saved,
+    /// off the main thread.
     @ObservationIgnored private(set) var screenshotWriting: Task<Void, Never>?
 
     /// Takes the virtual machine's picture as it is now and attaches it.
     func takeScreenshot() {
         guard state.canTakeScreenshot else { return }
-        guard let image = app.feedbackServices.captureScreen(app) else {
-            fail(
-                String(localized: "Screenshot not taken", table: "Feedback"),
-                String(
-                    localized: "The virtual machine\u{2019}s display isn\u{2019}t available right now.",
-                    table: "Feedback"))
-            return
-        }
         form.takingScreenshot = true
         let folder = folder
-        let encode = app.feedbackServices.encodeScreenshot
+        let app = app
+        let capture = app.feedbackServices.captureScreen
         screenshotWriting = Task { [weak self] in
-            let box = ImageBox(image: image)
-            let written = await Task.detached { try Self.writePNG(box.image, into: folder, encode: encode) }.result
-            let thumbnail = await image.byPreparingThumbnail(
-                ofSize: Self.thumbnailSize(for: image.size, longSide: CGFloat(SendFeedbackMedia.thumbnailPixels)))
-            guard let self else {
-                // The model was let go while the picture was written: nothing else will remove the file.
-                if case .success(let url) = written { folder.remove(url) }
+            let png = await capture(app)
+            guard let self else { return }
+            // A sheet closed while the picture was made takes none: its folder is gone, and nothing is written.
+            guard !closed else {
+                form.takingScreenshot = false
                 return
             }
+            guard let png, let image = UIImage(data: png) else {
+                form.takingScreenshot = false
+                fail(
+                    String(localized: "Screenshot not taken", table: "Feedback"),
+                    String(
+                        localized: "The virtual machine\u{2019}s display isn\u{2019}t available right now.",
+                        table: "Feedback"))
+                return
+            }
+            let written = await Task.detached { try Self.write(png, into: folder) }.result
+            let thumbnail = await image.byPreparingThumbnail(
+                ofSize: Self.thumbnailSize(for: image.size, longSide: CGFloat(SendFeedbackMedia.thumbnailPixels)))
             form.takingScreenshot = false
             switch written {
             case .success(let url):
@@ -289,14 +303,7 @@ final class SendFeedbackModel {
         }
     }
 
-    private nonisolated struct ImageBox: @unchecked Sendable {
-        let image: UIImage
-    }
-
-    private nonisolated static func writePNG(
-        _ image: UIImage, into folder: SendFeedbackFolder, encode: @Sendable (UIImage) -> Data?
-    ) throws -> URL {
-        guard let data = encode(image) else { throw CocoaError(.fileWriteUnknown) }
+    private nonisolated static func write(_ data: Data, into folder: SendFeedbackFolder) throws -> URL {
         let url = try folder.reserve("screenshot.png")
         try data.write(to: url)
         return url

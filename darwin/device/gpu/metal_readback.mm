@@ -2,7 +2,6 @@
 
 #include "metal_readback.hpp"
 
-#include "display_activity_log.hpp"
 #include "metal_scanout_shader.hpp"
 
 #if UML_GPU_VNC_STARTUP_TESTING
@@ -13,7 +12,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -48,6 +46,11 @@ struct ReadbackRequest {
     std::optional<ScanoutSampling> sampling;
     std::uint32_t generation {};
     ReadbackSource source {};
+    /* What the scanout's description says the pixels are. */
+    FrameColour colour {FrameColour::srgb};
+    /* Whether a ten-bit source may be drawn at ten bits (the scanout's
+     * MetalScanout::tenBitAllowed); a drawn request is 8 bits otherwise. */
+    bool tenBitAllowed {true};
 
     [[nodiscard]] ReadbackTarget target() const noexcept
     {
@@ -66,6 +69,7 @@ struct ReadbackCopy {
     ReadbackTarget target;
     std::uint32_t generation {};
     ReadbackSource source {};
+    FrameColour colour {FrameColour::srgb};
     bool complete {};
 };
 
@@ -91,7 +95,7 @@ void coverView(ReadbackRequest& request) noexcept
  * texture holds the whole newest image, so reading the union of both damages
  * from it shows everything the replaced request would have. A different view
  * or target has no common damage, so the newer request reads its whole
- * view. */
+ * view. (A different colour is placeLocked's, which sees it first.) */
 void absorb(ReadbackRequest& next, const ReadbackRequest& replaced) noexcept
 {
     if (next.viewX != replaced.viewX || next.viewY != replaced.viewY ||
@@ -134,20 +138,24 @@ readbackFormat(MTLPixelFormat format) noexcept
     case MTLPixelFormatRGBA8Unorm:
     case MTLPixelFormatRGBA8Unorm_sRGB:
         return protocol::GpuFormat::r8g8b8a8Unorm;
+    /* A frame of ten bits is read as the words it is, the private A2
+     * layout, and rounded to 8 bits once by whoever takes it (the VNC
+     * display's framebuffer, the capture's writer). */
+    case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatBGR10A2Unorm:
+        return static_cast<protocol::GpuFormat>(
+            protocol::gpuFormatUmlR10G10B10A2);
     default:
         return std::nullopt;
     }
 }
 
-/* The drawn image keeps the source's encoding: an sRGB texture is sampled in
- * linear light and written back as sRGB, so its bytes stay comparable to a
- * copied one. */
-[[nodiscard]] MTLPixelFormat drawnFormat(MTLPixelFormat source) noexcept
+/* Whether a copy of the texture's bytes is the private A2 layout: a
+ * BGR10A2Unorm texture holds blue in the low bits, so it is drawn (into
+ * RGB10A2Unorm) rather than copied. */
+[[nodiscard]] bool copiesAsReadbackFormat(MTLPixelFormat format) noexcept
 {
-    return source == MTLPixelFormatBGRA8Unorm_sRGB ||
-            source == MTLPixelFormatRGBA8Unorm_sRGB ?
-        MTLPixelFormatBGRA8Unorm_sRGB :
-        MTLPixelFormatBGRA8Unorm;
+    return format != MTLPixelFormatBGR10A2Unorm;
 }
 
 [[nodiscard]] bool rangeFits(
@@ -210,8 +218,11 @@ readbackFormat(MTLPixelFormat format) noexcept
 
 struct MetalReadbackState final :
     public std::enable_shared_from_this<MetalReadbackState> {
-    explicit MetalReadbackState(MetalReadback::PublishCallback callback)
+    MetalReadbackState(
+        MetalReadback::PublishCallback callback,
+        MetalReadback::Options settings)
         : publish(std::move(callback))
+        , options(std::move(settings))
     {
     }
 
@@ -220,7 +231,6 @@ struct MetalReadbackState final :
         ReadbackTarget target) noexcept
     {
         const auto placement = target.placement;
-        auto& activity = displayActivityLog();
         if (scanout.texture == nullptr || scanout.sourceWidth == 0 ||
             scanout.sourceHeight == 0 || scanout.width == 0 ||
             scanout.height == 0 || scanout.damageWidth == 0 ||
@@ -238,24 +248,6 @@ struct MetalReadbackState final :
             !rangeFits(
                 scanout.damageY, scanout.damageHeight,
                 scanout.sourceY + scanout.height)) {
-            activity.record(
-                "readback reject=geometry texture=%p source=%ux%u "
-                "view=%ux%u+%u+%u damage=%ux%u+%u+%u placement=%ux%u+%u+%u",
-                scanout.texture,
-                scanout.sourceWidth,
-                scanout.sourceHeight,
-                scanout.width,
-                scanout.height,
-                scanout.sourceX,
-                scanout.sourceY,
-                scanout.damageWidth,
-                scanout.damageHeight,
-                scanout.damageX,
-                scanout.damageY,
-                placement.width,
-                placement.height,
-                placement.x,
-                placement.y);
             return std::nullopt;
         }
 
@@ -263,28 +255,10 @@ struct MetalReadbackState final :
         if (!scanoutPassSamples(texture) ||
             texture.width < scanout.sourceWidth ||
             texture.height < scanout.sourceHeight) {
-            activity.record(
-                "readback reject=texture handle=%p type=%lu layers=%lu "
-                "samples=%lu size=%lux%lu need=%ux%u",
-                scanout.texture,
-                static_cast<unsigned long>(texture.textureType),
-                static_cast<unsigned long>(texture.arrayLength),
-                static_cast<unsigned long>(texture.sampleCount),
-                static_cast<unsigned long>(texture.width),
-                static_cast<unsigned long>(texture.height),
-                scanout.sourceWidth,
-                scanout.sourceHeight);
             return std::nullopt;
         }
         const auto format = readbackFormat(texture.pixelFormat);
         if (!format) {
-            activity.record(
-                "readback reject=format handle=%p pixelFormat=%lu "
-                "storage=%lu usage=%lu",
-                scanout.texture,
-                static_cast<unsigned long>(texture.pixelFormat),
-                static_cast<unsigned long>(texture.storageMode),
-                static_cast<unsigned long>(texture.usage));
             return std::nullopt;
         }
 
@@ -292,40 +266,16 @@ struct MetalReadbackState final :
          * bottom-up view is drawn instead, which samples the texture. */
         std::optional<ScanoutSampling> sampling;
         if (scanout.flipped || placement.width != scanout.width ||
-            placement.height != scanout.height) {
+            placement.height != scanout.height ||
+            !copiesAsReadbackFormat(texture.pixelFormat)) {
             if ((texture.usage & MTLTextureUsageShaderRead) == 0) {
-                activity.record(
-                    "readback reject=usage handle=%p usage=%lu",
-                    scanout.texture,
-                    static_cast<unsigned long>(texture.usage));
                 return std::nullopt;
             }
             sampling = scanoutPassSampling(texture, scanout);
             if (!sampling) {
-                activity.record(
-                    "readback reject=sampling handle=%p", scanout.texture);
                 return std::nullopt;
             }
         }
-        activity.record(
-            "readback accept handle=%p pixelFormat=%lu storage=%lu usage=%lu "
-            "size=%lux%lu damage=%ux%u+%u+%u placement=%ux%u+%u+%u "
-            "path=%s",
-            scanout.texture,
-            static_cast<unsigned long>(texture.pixelFormat),
-            static_cast<unsigned long>(texture.storageMode),
-            static_cast<unsigned long>(texture.usage),
-            static_cast<unsigned long>(texture.width),
-            static_cast<unsigned long>(texture.height),
-            scanout.damageWidth,
-            scanout.damageHeight,
-            scanout.damageX,
-            scanout.damageY,
-            placement.width,
-            placement.height,
-            placement.x,
-            placement.y,
-            sampling ? "draw" : "copy");
 
         return ReadbackRequest {
             .texture = texture,
@@ -343,6 +293,8 @@ struct MetalReadbackState final :
             .placement = placement,
             .epoch = target.epoch,
             .sampling = sampling,
+            .colour = frameColour(scanout.description),
+            .tenBitAllowed = scanout.tenBitAllowed,
         };
     }
 
@@ -367,9 +319,15 @@ struct MetalReadbackState final :
     [[nodiscard]] id<MTLRenderPipelineState> preparedDrawLocked(
         const ReadbackRequest& request)
     {
-        const auto format = drawnFormat(request.texture.pixelFormat);
+        /* The drawn image keeps the source's encoding: an sRGB texture is
+         * sampled in linear light and written back as sRGB, so its bytes
+         * stay comparable to a copied one. */
+        const auto format = scanoutDrawnFormat(
+            request.texture.pixelFormat, request.tenBitAllowed);
         auto& pipelines = format == MTLPixelFormatBGRA8Unorm_sRGB ?
-            srgbPipelines : unormPipelines;
+            srgbPipelines :
+            (format == MTLPixelFormatRGB10A2Unorm ? tenBitPipelines :
+                                                    unormPipelines);
         if (!pipelines)
             pipelines = makeScanoutPipelines(device, format);
         if (drawTarget == nil || drawTarget.pixelFormat != format ||
@@ -410,6 +368,7 @@ struct MetalReadbackState final :
                     .target = request.target(),
                     .generation = request.generation,
                     .source = request.source,
+                    .colour = request.colour,
                     .complete = coversView(request),
                 };
                 id<MTLRenderPipelineState> pipeline;
@@ -423,7 +382,11 @@ struct MetalReadbackState final :
                         return false;
                     copySource = drawTarget;
                     copyOrigin = MTLOriginMake(footprint.x, footprint.y, 0);
-                    copy.format = protocol::GpuFormat::b8g8r8a8Unorm;
+                    copy.format = drawTarget.pixelFormat ==
+                            MTLPixelFormatRGB10A2Unorm ?
+                        static_cast<protocol::GpuFormat>(
+                            protocol::gpuFormatUmlR10G10B10A2) :
+                        protocol::GpuFormat::b8g8r8a8Unorm;
                     copy.width = footprint.width;
                     copy.height = footprint.height;
                     copy.destinationX = request.placement.x + footprint.x;
@@ -520,6 +483,9 @@ struct MetalReadbackState final :
                 }];
                 activeCommands = commands;
                 inFlight = true;
+#if UML_GPU_VNC_STARTUP_TESTING
+                testing::captureStep(testing::CaptureStep::committing);
+#endif
                 [commands commit];
                 return true;
             } catch (...) {
@@ -540,12 +506,19 @@ struct MetalReadbackState final :
             testing::readbackCompletionCheckpoint();
 #endif
             bool mayPublish = false;
+            bool stopped = false;
             bool published = false;
             const bool guest = copy.source == ReadbackSource::guest;
+            bool commandsFailed =
+                commands.status != MTLCommandBufferStatusCompleted;
+#if UML_GPU_VNC_STARTUP_TESTING
+            if (testing::consumeReadbackFailure())
+                commandsFailed = true;
+#endif
             {
                 std::lock_guard lock(mutex);
-                mayPublish = running &&
-                    commands.status == MTLCommandBufferStatusCompleted;
+                stopped = !running;
+                mayPublish = !stopped && !commandsFailed;
                 callbackActive = mayPublish;
             }
             if (mayPublish) {
@@ -564,6 +537,7 @@ struct MetalReadbackState final :
                         .target = copy.target,
                         .generation = copy.generation,
                         .complete = copy.complete,
+                        .colour = copy.colour,
                     });
                     if (guest) {
                         (published ? presentedFrames : droppedFrames)
@@ -572,15 +546,14 @@ struct MetalReadbackState final :
                 } catch (...) {
                     reportFailure();
                 }
-            } else if (commands.status != MTLCommandBufferStatusCompleted) {
-                displayActivityLog().record(
-                    "readback incomplete status=%lu error=%ld",
-                    static_cast<unsigned long>(commands.status),
-                    static_cast<long>(commands.error.code));
+            } else if (commandsFailed && !stopped) {
+                /* A readback that finishes after shutdown() gave up on it
+                 * tells its owner nothing: the owner may be gone. */
                 reportFailure();
+                notifyFailed(copy.generation);
             }
 
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             callbackActive = false;
             activeCommands = nil;
             inFlight = false;
@@ -596,22 +569,43 @@ struct MetalReadbackState final :
             pending.reset();
             if (!published)
                 coverView(next);
+            const auto nextGeneration = next.generation;
             if (!scheduleLocked(std::move(next))) {
                 coverNext = true;
                 reportFailure();
+                /* A shutdown waits for the notice, as for a callback. */
+                callbackActive = true;
+                lock.unlock();
+                notifyFailed(nextGeneration);
+                lock.lock();
+                callbackActive = false;
             }
             stateChanged.notify_all();
         }
     }
 
-    /* A request for a target other than the previous request's reads its
-     * whole view: the framebuffer holds nothing of this target's image
-     * outside the damage. */
+    void notifyFailed(std::uint32_t generation) noexcept
+    {
+        if (!options.failed)
+            return;
+        try {
+            options.failed(generation);
+        } catch (...) {
+        }
+    }
+
+    /* A request for a target other than the previous request's, or of other
+     * colour, reads its whole view: the framebuffer holds nothing of this
+     * target's image outside the damage, and a colour class that changed has
+     * left the rest of it in the old one. */
     void placeLocked(ReadbackRequest& request) noexcept
     {
-        if (coverNext || (lastTarget && *lastTarget != request.target()))
+        if (coverNext || (lastTarget && *lastTarget != request.target()) ||
+            (lastColour && *lastColour != request.colour)) {
             coverView(request);
+        }
         lastTarget = request.target();
+        lastColour = request.colour;
         coverNext = false;
     }
 
@@ -631,20 +625,19 @@ struct MetalReadbackState final :
         next->source = source;
 
         std::lock_guard lock(mutex);
-        reportStatisticsLocked(false);
         if (!running)
             return PresentOutcome::unsupported;
         latest.reset();
         placeLocked(*next);
         if (!inFlight) {
             if (!scheduleLocked(std::move(*next))) {
-                displayActivityLog().record("readback reject=schedule");
                 /* Nothing reached the framebuffer, so the next request
                  * must not rely on this one's pixels. */
                 coverNext = true;
                 return PresentOutcome::unsupported;
             }
-            if (!directPathReported.exchange(
+            if (options.announce &&
+                !directPathReported.exchange(
                     true, std::memory_order_relaxed)) {
                 std::fputs(
                     "VNC display: asynchronous native Metal readback\n",
@@ -663,7 +656,7 @@ struct MetalReadbackState final :
                           : PresentOutcome::presented;
     }
 
-    bool remember(
+    void remember(
         const MetalScanout& scanout,
         ReadbackTarget target,
         ReadbackSource source) noexcept
@@ -675,29 +668,25 @@ struct MetalReadbackState final :
         latest.reset();
         if (running)
             latest = std::move(next);
-        return latest.has_value();
     }
 
-    bool refresh(std::uint32_t generation) noexcept
+    void refresh(std::uint32_t generation) noexcept
     {
         std::lock_guard lock(mutex);
         if (!running || !latest)
-            return false;
+            return;
         auto next = std::move(*latest);
         latest.reset();
         next.generation = generation;
         placeLocked(next);
         if (!inFlight) {
-            if (scheduleLocked(std::move(next)))
-                return true;
-            displayActivityLog().record("readback reject=schedule");
-            coverNext = true;
-            return false;
+            if (!scheduleLocked(std::move(next)))
+                coverNext = true;
+            return;
         }
         if (pending)
             absorb(next, *pending);
         pending = std::move(next);
-        return true;
     }
 
     void forget() noexcept
@@ -710,7 +699,8 @@ struct MetalReadbackState final :
         std::span<const std::uint8_t> image,
         std::size_t rowBytes,
         DisplaySize mode,
-        DisplayRectangle damage) noexcept
+        DisplayRectangle damage,
+        bool tenBit) noexcept
     {
         @autoreleasepool {
             try {
@@ -730,13 +720,15 @@ struct MetalReadbackState final :
                     stagingDevice = device;
                 }
                 bool created = false;
+                const MTLPixelFormat wanted = tenBit ?
+                    MTLPixelFormatRGB10A2Unorm : MTLPixelFormatBGRA8Unorm;
                 if (stagingTexture == nil ||
                     stagingTexture.width != mode.width ||
-                    stagingTexture.height != mode.height) {
+                    stagingTexture.height != mode.height ||
+                    stagingTexture.pixelFormat != wanted) {
                     stagingTexture = nil;
                     MTLTextureDescriptor* descriptor = [MTLTextureDescriptor
-                        texture2DDescriptorWithPixelFormat:
-                            MTLPixelFormatBGRA8Unorm
+                        texture2DDescriptorWithPixelFormat:wanted
                         width:mode.width
                         height:mode.height
                         mipmapped:NO];
@@ -793,23 +785,8 @@ struct MetalReadbackState final :
     void reportFailure() noexcept
     {
         if (!failureReported.exchange(true, std::memory_order_relaxed)) {
-            std::fputs("VNC Metal readback failed\n", stderr);
+            std::fprintf(stderr, "%s Metal readback failed\n", options.name);
         }
-    }
-
-    /* The guest and host frame counters are the only evidence that separates
-     * a display which never received a scanout from one which received and
-     * discarded every frame. */
-    void reportStatisticsLocked(bool final) noexcept
-    {
-        auto& activity = displayActivityLog();
-        if (!activity.enabled())
-            return;
-        const auto now = std::chrono::steady_clock::now();
-        if (!final && now - reportedAt < std::chrono::seconds(1))
-            return;
-        reportedAt = now;
-        recordDisplayStatistics("vnc", final, snapshot());
     }
 
     DisplayStatistics snapshot() const noexcept
@@ -824,8 +801,34 @@ struct MetalReadbackState final :
         };
     }
 
-    void shutdown() noexcept
+    void awaitScheduled(std::chrono::milliseconds limit) noexcept
     {
+        /* The buffer is taken under the lock that its completion takes, and
+         * waited for outside it. One that has finished was scheduled. */
+        id<MTLCommandBuffer> commands;
+        {
+            std::lock_guard lock(mutex);
+            commands = activeCommands;
+        }
+        if (commands != nil)
+            uml::gpu::awaitScheduled(commands, limit);
+#if UML_GPU_VNC_STARTUP_TESTING
+        if (commands == nil || commands.status >= MTLCommandBufferStatusScheduled)
+            testing::captureStep(testing::CaptureStep::scheduled);
+#endif
+    }
+
+    bool settle(std::chrono::milliseconds limit) noexcept
+    {
+        std::unique_lock lock(mutex);
+        return stateChanged.wait_for(lock, limit, [this] {
+            return !inFlight && !callbackActive;
+        });
+    }
+
+    void shutdown(std::chrono::milliseconds limit) noexcept
+    {
+        const auto end = std::chrono::steady_clock::now() + limit;
         id<MTLCommandBuffer> commands;
         {
             std::lock_guard lock(mutex);
@@ -836,16 +839,26 @@ struct MetalReadbackState final :
             latest.reset();
             commands = activeCommands;
         }
-        [commands waitUntilCompleted];
+        if (commands != nil)
+            (void)uml::gpu::awaitCompleted(commands, limit);
         std::unique_lock lock(mutex);
-        stateChanged.wait(lock, [this] {
-            return !inFlight && !callbackActive;
-        });
-        reportStatisticsLocked(true);
+        if (!stateChanged.wait_until(lock, end, [this] {
+                return !inFlight && !callbackActive;
+            })) {
+            /* The completion handler that has not run is not waited for, and
+             * what `publish` holds stays for it: it finds the readback stopped
+             * and publishes nothing. */
+            std::fprintf(
+                stderr,
+                "%s readback: a frame was still on the GPU at shutdown\n",
+                options.name);
+            return;
+        }
         publish = {};
     }
 
     MetalReadback::PublishCallback publish;
+    const MetalReadback::Options options;
     mutable std::mutex mutex;
     std::condition_variable stateChanged;
     id<MTLDevice> device;
@@ -856,6 +869,9 @@ struct MetalReadbackState final :
     id<MTLTexture> drawTarget;
     std::optional<ScanoutPipelines> unormPipelines;
     std::optional<ScanoutPipelines> srgbPipelines;
+    /* A frame of ten bits is drawn into RGB10A2Unorm, which keeps its ten
+     * bits for the one rounding. */
+    std::optional<ScanoutPipelines> tenBitPipelines;
     /* The display's CPU image of the guest mode, for a CPU fallback that
      * must be scaled. Owned by the display's thread. */
     id<MTLTexture> stagingTexture;
@@ -863,6 +879,7 @@ struct MetalReadbackState final :
     /* The whole view of the newest scanout nobody read back. */
     std::optional<ReadbackRequest> latest;
     std::optional<ReadbackTarget> lastTarget;
+    std::optional<FrameColour> lastColour;
     bool coverNext {};
     bool running {true};
     bool inFlight {};
@@ -873,11 +890,16 @@ struct MetalReadbackState final :
     std::atomic_uint64_t presentedFrames {};
     std::atomic_uint64_t droppedFrames {};
     std::atomic_uint64_t cpuFallbackFrames {};
-    std::chrono::steady_clock::time_point reportedAt {};
 };
 
 MetalReadback::MetalReadback(PublishCallback publish)
-    : state_(std::make_shared<MetalReadbackState>(std::move(publish)))
+    : MetalReadback(std::move(publish), Options {})
+{
+}
+
+MetalReadback::MetalReadback(PublishCallback publish, Options options)
+    : state_(std::make_shared<MetalReadbackState>(
+          std::move(publish), std::move(options)))
 {
 }
 
@@ -895,17 +917,17 @@ PresentOutcome MetalReadback::present(
     return state_->present(scanout, target, generation, source);
 }
 
-bool MetalReadback::remember(
+void MetalReadback::remember(
     const MetalScanout& scanout,
     ReadbackTarget target,
     ReadbackSource source) noexcept
 {
-    return state_->remember(scanout, target, source);
+    state_->remember(scanout, target, source);
 }
 
-bool MetalReadback::refresh(std::uint32_t generation) noexcept
+void MetalReadback::refresh(std::uint32_t generation) noexcept
 {
-    return state_->refresh(generation);
+    state_->refresh(generation);
 }
 
 void MetalReadback::forget() noexcept
@@ -913,13 +935,19 @@ void MetalReadback::forget() noexcept
     state_->forget();
 }
 
+void MetalReadback::awaitScheduled(std::chrono::milliseconds limit) noexcept
+{
+    state_->awaitScheduled(limit);
+}
+
 std::optional<MetalScanout> MetalReadback::stage(
     std::span<const std::uint8_t> image,
     std::size_t rowBytes,
     DisplaySize mode,
-    DisplayRectangle damage) noexcept
+    DisplayRectangle damage,
+    bool tenBit) noexcept
 {
-    return state_->stage(image, rowBytes, mode, damage);
+    return state_->stage(image, rowBytes, mode, damage, tenBit);
 }
 
 void MetalReadback::releaseStaging() noexcept
@@ -937,10 +965,15 @@ void MetalReadback::recordCpuFallbackFrame() noexcept
     state_->cpuFallbackFrames.fetch_add(1, std::memory_order_relaxed);
 }
 
-void MetalReadback::shutdown() noexcept
+bool MetalReadback::settle(std::chrono::milliseconds limit) noexcept
+{
+    return !state_ || state_->settle(limit);
+}
+
+void MetalReadback::shutdown(std::chrono::milliseconds limit) noexcept
 {
     if (state_)
-        state_->shutdown();
+        state_->shutdown(limit);
 }
 
 #if UML_GPU_VNC_STARTUP_TESTING

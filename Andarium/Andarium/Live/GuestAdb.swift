@@ -231,6 +231,10 @@ nonisolated struct AdbGuestOperations: Sendable {
     /// that is not the run itself gives the run's mark (`LiveRuntime.runMark`)
     /// or one of its own that no sweep of the run's guest could take for it.
     var run: GuestRunMark
+    /// How an install or an import that has put something into the guest asks
+    /// the guest to write its storage back (`GuestWriteBack`); a hosted test
+    /// names a recording one.
+    var writeBack = GuestWriteBack()
 
     /// Asks Android for a bug report and stages it for the share sheet.
     /// Cancelling the task stops the dump in the guest and removes what it
@@ -304,10 +308,23 @@ nonisolated struct AdbGuestOperations: Sendable {
     }
 
     /// Runs a command in the guest's shell and returns what it printed.
-    func shell(_ command: String, limit: Duration = .seconds(60)) async throws -> ShellResult {
+    /// `beforeSend` runs on the main actor once the guest is connected, and the
+    /// command is not sent where it throws, or where the operation has ended.
+    /// A cancel made on the main actor therefore cannot land while it runs.
+    func shell(
+        _ command: String, limit: Duration = .seconds(60), beforeSend: (@MainActor @Sendable () throws -> Void)? = nil
+    ) async throws -> ShellResult {
         guard let identity else { throw AdbFailure(.keyRejected, activity: .bugReport) }
         return try await AdbOperationRunner.run(identity: identity, clock: clock, connector: connector) { session in
             try session.run { connection in
+                if let beforeSend {
+                    try DispatchQueue.main.sync {
+                        try MainActor.assumeIsolated {
+                            try session.watchdog.check()
+                            try beforeSend()
+                        }
+                    }
+                }
                 session.watchdog.arm(idle: limit, overall: limit)
                 return try connection.runShell(command)
             }
@@ -339,7 +356,7 @@ nonisolated struct AdbGuestOperations: Sendable {
         let device = device
         let hostFree = hostFree
         let trail = ApkInstallTrail()
-        let step = ApkDataStep(run: run, partials: partials)
+        let step = ApkDataStep(run: run, partials: partials, writeBack: writeBack)
         let outcome: ApkInstallOutcome
         do {
             outcome = try await AdbOperationRunner.run(
@@ -364,7 +381,10 @@ nonisolated struct AdbGuestOperations: Sendable {
     /// Installs one APK from the file `open` opens, on the thread of the
     /// operation, so that the file that is checked is the file that is sent.
     /// For the release's own Magisk app (`RootRelease.openApk`); cancellable
-    /// while it is sent, and nothing of it needs undoing in the guest.
+    /// while it is sent, and nothing of it needs undoing in the guest. The boot
+    /// screen's step counts this call against its 45 second limit
+    /// (`RootAppStep`), so the guest is asked to write back without waiting
+    /// for it: the package manager's `Success` is the result.
     func installReleaseApk(
         name: String, open: @escaping @Sendable () throws -> FileChunkReader,
         update: @escaping @Sendable (BusyUpdate) -> Void
@@ -372,15 +392,17 @@ nonisolated struct AdbGuestOperations: Sendable {
         guard let identity else { throw AdbFailure(.keyRejected, activity: .installApp) }
         let device = device
         let hostFree = hostFree
+        let writeBack = writeBack
         do {
             try await AdbOperationRunner.run(identity: identity, clock: clock, connector: connector) { session in
                 try ApkInstallOperation.sendPlain(
                     session: session, reader: open(), name: name, device: device, bypassLowTargetSdkBlock: false,
-                    hostFree: hostFree, update: update)
+                    hostFree: hostFree, writeBack: nil, update: update)
             }
         } catch {
             throw AdbOperationRunner.presented(error, activity: .installApp)
         }
+        writeBack.requestWithoutWaiting(reason: "install")
     }
 
     /// Undoes what an install left in the guest, on connections of their own
@@ -420,6 +442,56 @@ nonisolated struct AdbGuestOperations: Sendable {
                 let stream = try connection.open(PackageInstallCommand.abandonSession(id))
                 _ = try stream.readToEnd(limit: PackageInstallCommand.replyBudgetBytes)
             }
+        }
+    }
+
+    // MARK: Recovery
+
+    /// Asks Recovery to reboot to Android or back into Recovery.
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws -> RecoveryControlOutcome {
+        do {
+            return try await AdbOperationRunner.run(
+                identity: identity, clock: clock, connector: connector, connectLimit: .seconds(10)
+            ) { session in
+                try session.run { connection in
+                    session.watchdog.arm(idle: .seconds(15), overall: .seconds(15))
+                    return try RecoveryRebootTarget.reboot(target, on: connection)
+                }
+            }
+        } catch {
+            throw RecoveryMessages.presented(error, activity: .recoveryControl)
+        }
+    }
+
+    /// Asks Recovery to power off via ADB shell.
+    func powerOffFromRecovery() async throws -> RecoveryControlOutcome {
+        do {
+            return try await AdbOperationRunner.run(
+                identity: identity, clock: clock, connector: connector, connectLimit: .seconds(10)
+            ) { session in
+                try session.run { connection in
+                    session.watchdog.arm(idle: .seconds(15), overall: .seconds(15))
+                    return try RecoveryPowerOff.powerOff(on: connection)
+                }
+            }
+        } catch {
+            throw RecoveryMessages.presented(error, activity: .recoveryControl)
+        }
+    }
+
+    /// Best-effort read of Recovery's logs over ADB shell.
+    func recoveryGuestLogs() async -> RecoveryGuestLogs {
+        do {
+            return try await AdbOperationRunner.run(
+                identity: identity, clock: clock, connector: connector, connectLimit: .seconds(4)
+            ) { session in
+                try session.run { connection in
+                    session.watchdog.arm(idle: .seconds(8), overall: .seconds(8))
+                    return RecoveryGuestLogs.collect(on: connection)
+                }
+            }
+        } catch {
+            return RecoveryGuestLogs(unavailable: .noAnswer)
         }
     }
 }

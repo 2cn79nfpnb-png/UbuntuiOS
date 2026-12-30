@@ -21,7 +21,8 @@ ROOTFS=
 # artifact it names.
 # shellcheck disable=SC1091
 . "$ROOT_DIR/kernel/mainline-6.18/artifacts/accepted-4k.env"
-ARTIFACT=${UML_MAINLINE_618_KERNEL_ARTIFACT_DIR:-"$ROOT_DIR/.build/kernel/artifacts/$UML_KERNEL_ARTIFACT_DIRECTORY_NAME"}
+DEFAULT_ARTIFACT="$ROOT_DIR/.build/kernel/artifacts/$UML_KERNEL_ARTIFACT_DIRECTORY_NAME"
+ARTIFACT=${UML_MAINLINE_618_KERNEL_ARTIFACT_DIR:-"$DEFAULT_ARTIFACT"}
 BUNDLE_ID=com.imxieyi.Kernarium
 DERIVED_DATA="$ROOT_DIR/.build/kernarium-xcode-derived"
 INITRAMFS_TOOL="$ROOT_DIR/.build/presets/macos-integration/bin/uml-initramfs"
@@ -30,18 +31,17 @@ AQUARIUM=0
 GUEST_BUNDLE=
 JOBS=4
 SKIP_BUILD=0
+IGNORE_UNCOMMITTED=0
 ANDROID_AUTOMATION=0
 ONLY_TESTING=KernariumTests
 TEST_ENVIRONMENT=
 
-fail()
-{
+fail() {
 	printf '%s\n' "Kernarium/scripts/run-ios-mac.sh: $*" >&2
 	exit 1
 }
 
-usage()
-{
+usage() {
 	printf '%s\n' \
 		"Usage: Kernarium/scripts/run-ios-mac.sh [options]" \
 		"" \
@@ -56,6 +56,9 @@ usage()
 		"  --artifact PATH  Accepted kernel artifact directory" \
 		"  --jobs NUMBER  Parallel build jobs (default: 4)" \
 		"  --no-build     Stage and launch the installed app as it stands" \
+		"  --ignore-uncommitted  Build the runtimes from the commit although" \
+		"                 runtime inputs have uncommitted changes (they are" \
+		"                 packaged from the commit, never from the work tree)" \
 		"  --android-automation  Build and package the automation Android" \
 		"                 runtime, whose launch may turn ADB authorization off" \
 		"  --only-testing TEST  Run TEST instead of all of KernariumTests; the" \
@@ -95,6 +98,10 @@ while [ "$#" -gt 0 ]; do
 		SKIP_BUILD=1
 		shift
 		;;
+	--ignore-uncommitted)
+		IGNORE_UNCOMMITTED=1
+		shift
+		;;
 	--aquarium)
 		AQUARIUM=1
 		shift
@@ -123,7 +130,7 @@ $2"
 		INITRAMFS_TOOL=$2
 		shift 2
 		;;
-	-h|--help)
+	-h | --help)
 		usage
 		exit 0
 		;;
@@ -142,7 +149,7 @@ with open(sys.argv[1], encoding="utf-8") as handle:
     accepted = json.load(handle)["images"]["kde"]["accepted"]
 print(f"{accepted['release']}/{accepted['file']}")
 PYTHON
-) || fail "cannot read the accepted KDE image from images.json"
+	) || fail "cannot read the accepted KDE image from images.json"
 	ROOTFS="$ROOT_DIR/.build/rootfs/$ROOTFS"
 fi
 [ -f "$ROOTFS" ] || fail "rootfs image is unavailable: $ROOTFS"
@@ -151,7 +158,7 @@ fi
 ROOTFS_FILENAME=$(basename -- "$ROOTFS")
 case "$ROOTFS_FILENAME" in
 *[[:space:],:\"]*) fail "the image name cannot be a kernel argument: $ROOTFS_FILENAME" ;;
-*.erofs|*.ext4) ;;
+*.erofs | *.ext4) ;;
 *) fail "rootfs must have an .erofs or .ext4 suffix: $ROOTFS" ;;
 esac
 [ -d "$ARTIFACT" ] ||
@@ -159,28 +166,29 @@ esac
 if [ "$AQUARIUM" -eq 1 ]; then
 	[ -x "$INITRAMFS_TOOL" ] ||
 		fail "uml-initramfs is unavailable: $INITRAMFS_TOOL; build it or pass --initramfs-tool"
-	PRESET=kernarium-ios-device-automation
 	PACKAGE_OPTION=--automation
 else
-	PRESET=kernarium-ios-device
 	PACKAGE_OPTION=
 fi
-ANDROID_PRESET=
 if [ "$ANDROID_AUTOMATION" -eq 1 ]; then
-	ANDROID_PRESET=kernarium-ios-device-android-automation
 	PACKAGE_OPTION="$PACKAGE_OPTION --android-automation"
 fi
 
 CDPATH= cd -- "$ROOT_DIR"
 if [ "$SKIP_BUILD" -eq 0 ]; then
-	cmake --preset "$PRESET" \
-		-DUML_MAINLINE_618_KERNEL_ARTIFACT_DIR="$ARTIFACT"
-	cmake --build --preset "$PRESET" --parallel "$JOBS"
-	if [ -n "$ANDROID_PRESET" ]; then
-		cmake --preset "$ANDROID_PRESET"
-		cmake --build --preset "$ANDROID_PRESET" --parallel "$JOBS"
-	fi
-	"$ROOT_DIR/Kernarium/scripts/package-ios-frameworks.sh" $PACKAGE_OPTION
+	# The package is built from the commit (package-ios-frameworks.sh), with the
+	# kernel the commit accepts unless another artifact was named.
+	# shellcheck disable=SC2086 # one option per word
+	set -- $PACKAGE_OPTION
+	case "$ARTIFACT" in
+	/*) ;;
+	*) ARTIFACT="$ROOT_DIR/$ARTIFACT" ;;
+	esac
+	[ "$ARTIFACT" = "$DEFAULT_ARTIFACT" ] ||
+		set -- "$@" --configure-arg "-DUML_MAINLINE_618_KERNEL_ARTIFACT_DIR=$ARTIFACT"
+	[ "$IGNORE_UNCOMMITTED" -eq 0 ] || set -- "$@" --ignore-uncommitted
+	CMAKE_BUILD_PARALLEL_LEVEL=$JOBS \
+		"$ROOT_DIR/Kernarium/scripts/package-ios-frameworks.sh" "$@"
 	xcodebuild \
 		-project "$ROOT_DIR/Kernarium/Kernarium.xcodeproj" \
 		-scheme Kernarium \
@@ -189,10 +197,15 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 		-derivedDataPath "$DERIVED_DATA" \
 		-jobs "$JOBS" \
 		build
-	# The x86-64 JIT and the FEXCore it embeds are macOS-only.
+	# The x86-64 JIT and the FEXCore it embeds are in macOS and in the
+	# iOS device x86_64 runtime alone: no Kernarium product carries them.
 	python3 -B "$ROOT_DIR/scripts/check-no-fexcore.py" \
 		"$DERIVED_DATA/Build/Products" ||
 		fail "a built Kernarium product carries FEXCore"
+	# The x86-64 gadget engine is the iOS x86_64 runtime's alone.
+	python3 -B "$ROOT_DIR/scripts/check-no-x86-engine.py" \
+		"$DERIVED_DATA/Build/Products" ||
+		fail "a built Kernarium product carries the x86-64 engine"
 	# The AOT runtime's diagnostics build is for tests only.
 	python3 -B "$ROOT_DIR/scripts/check-no-aot-diagnostics.py" \
 		"$DERIVED_DATA/Build/Products" ||
@@ -202,8 +215,7 @@ fi
 # An iOS application on macOS is sandboxed into a per-bundle data container and
 # cannot read a path outside it, so the rootfs is copied in rather than
 # referenced in place.
-resolve_container()
-{
+resolve_container() {
 	python3 -B - "$BUNDLE_ID" <<'PYTHON'
 import pathlib
 import plistlib
@@ -263,7 +275,7 @@ LAUNCH_ROOTFS=$ROOTFS_FILENAME
 printf '%s\n' "copied rootfs to $DATA_CONTAINER/Documents/$ROOTFS_FILENAME"
 if [ -n "$GUEST_BUNDLE" ]; then
 	case "$GUEST_BUNDLE" in
-	*/*|"") fail "--guest-bundle takes a plain name, not a path" ;;
+	*/* | "") fail "--guest-bundle takes a plain name, not a path" ;;
 	esac
 	BUNDLE_PATH="$DATA_CONTAINER/Documents/${GUEST_BUNDLE%.kern}.kern"
 	# Assembling again would discard the writable disk the guest has been

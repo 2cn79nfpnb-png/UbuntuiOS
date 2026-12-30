@@ -202,16 +202,11 @@ struct NoticeBackingTests {
         controller.view.layoutIfNeeded()
 
         var frames: [String: CGRect] = [:]
-        func visit(_ node: NSObject, depth: Int = 0) {
-            guard depth < 64 else { return }
+        for node in ScreenTree.nodes(in: controller.view) {
             if let label = node.accessibilityLabel, let wanted = labels.first(where: { label.hasPrefix($0) }) {
                 frames[wanted] = controller.view.convert(node.accessibilityFrame, from: lease.window.screen.coordinateSpace)
             }
-            var children = (node.accessibilityElements ?? []).compactMap { $0 as? NSObject }
-            if let view = node as? UIView { children += view.subviews }
-            for child in children { visit(child, depth: depth + 1) }
         }
-        visit(controller.view)
         func scrolls(_ view: UIView) -> Int {
             (view is UIScrollView ? 1 : 0) + view.subviews.reduce(0) { $0 + scrolls($1) }
         }
@@ -473,6 +468,27 @@ struct NoticeBackingTests {
         ]
         for notice in notices {
             #expect(try await glassLayers(of: notice.view) == 0, "the \(notice.name) notice")
+        }
+    }
+
+    /// In a room wider than the notices (Android turned on a phone, an iPad) the failed-open card is as wide as the
+    /// network and graphics memory notices, `NoticeBacking.cardWidth` and its padding: it has no limit of its own.
+    @Test func theFailedOpenCardIsAsWideAsTheOtherNoticesInARoomWiderThanTheNotices() {
+        let model = model
+        let banner = AppOpenBanner(
+            serial: 1, failure: .tookTooLong, label: "Comet Hop", app: component, component: component, shownAt: Date())
+        let room = CGSize(width: 1000, height: 2000)
+        func width(_ view: some View) -> CGFloat {
+            UIHostingController(rootView: view.environment(model).dynamicTypeSize(.large)).sizeThatFits(in: room).width
+        }
+        let notices: [(name: String, width: CGFloat)] = [
+            ("network", width(NetworkNoticeBanner(denial: .wifi, openSettings: {}, dismiss: {}))),
+            ("graphics memory", width(GraphicsNoticeBanner(dismiss: {}))),
+            ("app failing to open", width(AppOpenFailureBanner(banner: banner, retry: {}, dismiss: {}))),
+        ]
+        let drawn = NoticeBacking.cardWidth + 2 * NoticeColumn<EmptyView>.inset
+        for notice in notices {
+            #expect(notice.width == drawn, "the \(notice.name) notice is \(notice.width) wide, not \(drawn)")
         }
     }
 }

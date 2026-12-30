@@ -14,6 +14,11 @@ through the gadget syscall adapters and construct native x86-64 signal
 and XSAVE frames. Add the slice-scoped MAP_32BIT and MAP_ABOVE4G flags
 plus low-window and above-4-GiB unmapped-area allocation.
 
+A 32-bit call gets the low half of each argument register, which keeps
+its whole value for the task, a tracer and seccomp, as on Linux x86. A
+number set with PTRACE_SET_SYSCALL_INFO is also what a seccomp rollback
+leaves in RAX.
+
 Select UML_DARWIN_MM_SHARED: the slice's tasks run under the host's
 x86-64 JIT, the one reader of the mm-shared dispatch flag.
 
@@ -23,33 +28,34 @@ adapters remain rejected.
 
 Signed-off-by: Yi Xie <imxieyi@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
 ---
  arch/arm64/um/Kconfig                 |  25 +-
  arch/arm64/um/Makefile                |  19 +-
  arch/arm64/um/asm/elf.h               | 170 ++----
  arch/arm64/um/asm/mman.h              |   5 +
  arch/arm64/um/asm/processor.h         |  13 +-
- arch/arm64/um/asm/ptrace.h            |  41 +-
- arch/arm64/um/asm/syscall.h           |  40 +-
+ arch/arm64/um/asm/ptrace.h            |  43 +-
+ arch/arm64/um/asm/syscall.h           |  53 +-
  arch/arm64/um/asm/unistd.h            |  33 ++
  arch/arm64/um/asm/user.h              |  29 +-
  arch/arm64/um/mmap.c                  | 123 +++-
- arch/arm64/um/ptrace.c                | 345 ++++-------
- arch/arm64/um/shared/sysdep/ptrace.h  | 219 ++++---
+ arch/arm64/um/ptrace.c                | 410 ++++---------
+ arch/arm64/um/shared/sysdep/ptrace.h  | 212 ++++---
  arch/arm64/um/signal.c                | 628 ++++++++++++++------
  arch/arm64/um/tls.c                   |  10 +-
- arch/arm64/um/x86_64_syscalls.c       | 806 ++++++++++++++++++++++++++
+ arch/arm64/um/x86_64_syscalls.c       | 808 ++++++++++++++++++++++++++
  arch/arm64/um/x86_syscall_tables.c    |  32 +
- arch/um/include/asm/syscall-generic.h |   2 +-
+ arch/um/include/asm/syscall-generic.h |   5 +-
  arch/um/kernel/exec.c                 |   5 +
- arch/um/kernel/skas/syscall.c         |  19 +
+ arch/um/kernel/skas/syscall.c         |  37 +-
  arch/um/kernel/trap.c                 |   3 +
  arch/um/os-Darwin/skas/process.c      | 109 +++-
  fs/eventpoll.c                        |   2 +-
  fs/open.c                             |   4 +-
  include/linux/eventpoll.h             |  24 +
  include/linux/fs.h                    |   2 +
- 25 files changed, 1981 insertions(+), 727 deletions(-)
+ 25 files changed, 2007 insertions(+), 797 deletions(-)
  create mode 100644 arch/arm64/um/asm/unistd.h
  create mode 100644 arch/arm64/um/x86_64_syscalls.c
  create mode 100644 arch/arm64/um/x86_syscall_tables.c
@@ -110,18 +116,20 @@ index 1f8ca002428d50244d6501cdb626447b08556dea..fc4b11b5702854b92f7a626abd660ac5
 -	def_bool y
 +	def_bool !UML_X86_64_USERSPACE_ONLY
 diff --git a/arch/arm64/um/Makefile b/arch/arm64/um/Makefile
-index ca874d4168ca7dc7bcf426ffe7c868a094c21211..3e3d617851f7c6299fd5402158d87c6d38fa4b9f 100644
+index ea194ac4aa506e65c3d33e2482c0c24de15b8d9f..786b0401ddfb057bb2b33cb36f9ac861a0c50475 100644
 --- a/arch/arm64/um/Makefile
 +++ b/arch/arm64/um/Makefile
-@@ -1,12 +1,29 @@
+@@ -1,7 +1,8 @@
  # SPDX-License-Identifier: GPL-2.0
  
  obj-y := bugs.o delay.o fault.o mem.o mmap.o ptrace.o registers.o setjmp.o \
 -	signal.o subarch.o syscall_table.o syscalls.o sysrq.o tls.o
 +	signal.o subarch.o syscall_table.o syscalls.o sysrq.o tls.o \
 +	x86_64_syscalls.o
- obj-$(CONFIG_UML_ARM64_SME) += sme.o sme_signal.o
- obj-$(CONFIG_UML_ARM64_TAGGED_ADDR_ABI) += tagged_addr.o
+ ifeq ($(CONFIG_UML_X86_64_USERSPACE_ONLY),)
+ obj-y += pauth.o
+ endif
+@@ -10,6 +11,22 @@ obj-$(CONFIG_UML_ARM64_TAGGED_ADDR_ABI) += tagged_addr.o
  obj-$(CONFIG_UML_ARM64_VDSO) += vdso/
  obj-$(CONFIG_UML_ARM64_AARCH32) += aarch32.o aarch32_pages.o \
  	armv8_deprecated.o ptrace32.o signal32.o sys32.o sys_compat.o
@@ -377,10 +385,10 @@ index 1a0753af906d05cc1aac2c220670cccb2623c84c..af84948ee10bbe8423bd3cc0b4f7ca5e
  
  #ifdef UML_HOST_DARWIN
 diff --git a/arch/arm64/um/asm/processor.h b/arch/arm64/um/asm/processor.h
-index 17a153aa95c1ea04362efa00f564a8f5ff89543f..67a7fc597878391b267036cfcf1de5f97e8d9e4f 100644
+index 671010bf6166182db6cb5c207c1b469e1b9e103b..0155e4216f661fab4c9dfda8007f35da0903a031 100644
 --- a/arch/arm64/um/asm/processor.h
 +++ b/arch/arm64/um/asm/processor.h
-@@ -62,8 +62,9 @@ extern void uml_arm64_tagged_addr_flush_thread(void);
+@@ -75,8 +75,9 @@ extern void uml_arm64_tagged_addr_flush_thread(void);
  
  /* Seccomp exposes KSTK_EIP as si_call_addr, so use the guest user PC. */
  #define KSTK_EIP(task) UPT_IP(&(task)->thread.regs.regs)
@@ -392,7 +400,7 @@ index 17a153aa95c1ea04362efa00f564a8f5ff89543f..67a7fc597878391b267036cfcf1de5f9
  
  #ifdef UML_HOST_DARWIN
  void darwin_cpu_relax(void);
-@@ -98,6 +99,14 @@ static __always_inline void cpu_relax(void)
+@@ -111,6 +112,14 @@ static __always_inline void cpu_relax(void)
  	PAGE_ALIGN(UML_COMPAT_TASK_SIZE / 4)
  #endif
  
@@ -408,7 +416,7 @@ index 17a153aa95c1ea04362efa00f564a8f5ff89543f..67a7fc597878391b267036cfcf1de5f9
  
  #endif
 diff --git a/arch/arm64/um/asm/ptrace.h b/arch/arm64/um/asm/ptrace.h
-index 68f9293d262b686cf11b2d4a006c2f894f541773..b132ad664ae559e1adf5bf0f63d65c7b55eea115 100644
+index 6ece134adc7f0eaef00ebb2904824dd08bf0661c..b132ad664ae559e1adf5bf0f63d65c7b55eea115 100644
 --- a/arch/arm64/um/asm/ptrace.h
 +++ b/arch/arm64/um/asm/ptrace.h
 @@ -9,19 +9,6 @@ enum {
@@ -431,7 +439,7 @@ index 68f9293d262b686cf11b2d4a006c2f894f541773..b132ad664ae559e1adf5bf0f63d65c7b
  #include <asm/ptrace-generic.h>
  
  #define user_mode(state) UPT_IS_USER(&(state)->regs)
-@@ -32,21 +19,14 @@ enum {
+@@ -32,23 +19,14 @@ enum {
  #define PT_REGS_BP(state) PT_REGS_FP(state)
  #define PT_REGS_LR(state) UPT_LR(&(state)->regs)
  #define PT_REGS_PSTATE(state) UPT_PSTATE(&(state)->regs)
@@ -443,6 +451,8 @@ index 68f9293d262b686cf11b2d4a006c2f894f541773..b132ad664ae559e1adf5bf0f63d65c7b
 - * call at the next entry stop.
 - */
 -#define PT_REGS_RESTORE_SYSCALL_NR(state) ((void)0)
+-/* As forget_syscall() of native arm64. */
+-#define PT_REGS_FORGET_SYSCALL(state) (PT_REGS_SYSCALL_NR(state) = -1)
 -#define PT_REGS_SYSCALL_RET(state) PT_REGS_X(state, 0)
 +#define PT_REGS_ORIG_SYSCALL(state) ((state)->regs.orig_x0)
 +#define PT_REGS_SYSCALL_RET(state) UPT_SYSCALL_RETURN(&(state)->regs)
@@ -456,7 +466,7 @@ index 68f9293d262b686cf11b2d4a006c2f894f541773..b132ad664ae559e1adf5bf0f63d65c7b
  
  static inline long regs_return_value(struct pt_regs *regs)
  {
-@@ -67,19 +47,4 @@ static inline int ptrace_set_thread_area(struct task_struct *child, int index,
+@@ -69,19 +47,4 @@ static inline int ptrace_set_thread_area(struct task_struct *child, int index,
  
  extern void arch_switch_to(struct task_struct *to);
  
@@ -477,10 +487,10 @@ index 68f9293d262b686cf11b2d4a006c2f894f541773..b132ad664ae559e1adf5bf0f63d65c7b
 -
  #endif
 diff --git a/arch/arm64/um/asm/syscall.h b/arch/arm64/um/asm/syscall.h
-index 87c04e32a52fbe1213d88a72d7a7edabdda3a723..4b693f9c17a44cf36913cf91ca080661b5efe504 100644
+index 87c04e32a52fbe1213d88a72d7a7edabdda3a723..b2af8482eb60021a2c51d00608176cdfcc17f870 100644
 --- a/arch/arm64/um/asm/syscall.h
 +++ b/arch/arm64/um/asm/syscall.h
-@@ -10,32 +10,32 @@ typedef asmlinkage long (*sys_call_ptr_t)(unsigned long, unsigned long,
+@@ -10,32 +10,45 @@ typedef asmlinkage long (*sys_call_ptr_t)(unsigned long, unsigned long,
  
  extern const sys_call_ptr_t sys_call_table[];
  
@@ -511,6 +521,19 @@ index 87c04e32a52fbe1213d88a72d7a7edabdda3a723..4b693f9c17a44cf36913cf91ca080661
 -#endif
 +	(UPT_X86_64_COMPAT_SYSCALL(r) ? __NR_sched_yield : 24)
 +#define UML_SYSCALL_OUT_OF_TABLE(r, nr) (-ENOSYS)
++
++/*
++ * A 32-bit call gets the low half of each argument register, as on Linux x86.
++ * The register keeps its whole value, which the task, its tracer and seccomp
++ * see.
++ */
++static inline unsigned long
++uml_syscall_arg(const struct uml_pt_regs *r, unsigned long value)
++{
++	return UPT_X86_64_COMPAT_SYSCALL(r) ? (u32)value : value;
++}
++
++#define UML_SYSCALL_ARG(r, value) uml_syscall_arg(r, value)
  
  static inline int syscall_get_arch(struct task_struct *task)
  {
@@ -761,23 +784,25 @@ index 3abc8e9a6b88a4929cb85746a9e6060ac7457b82..d840d7887265609d58cfe47450ce8a3f
  }
 -#endif
 diff --git a/arch/arm64/um/ptrace.c b/arch/arm64/um/ptrace.c
-index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f70ed2926c 100644
+index 2c0e09327bd05ec154dcc37b68062b4875ec0904..9b5193e03c41bc20f551bb236f9d96f70ed2926c 100644
 --- a/arch/arm64/um/ptrace.c
 +++ b/arch/arm64/um/ptrace.c
-@@ -1,92 +1,111 @@
+@@ -1,98 +1,111 @@
  // SPDX-License-Identifier: GPL-2.0
  
 -#include <linux/bits.h>
 -#include <linux/compat.h>
  #include <linux/elf.h>
+-#include <linux/log2.h>
+-#include <linux/prctl.h>
  #include <linux/regset.h>
  #include <linux/sched.h>
  #include <linux/uaccess.h>
  #include <asm/ptrace.h>
  #include <asm/user.h>
+-#include <uapi/asm/ptrace.h>
 -#ifdef CONFIG_UML_ARM64_SME
 -#include <asm/sigcontext.h>
--#include <uapi/asm/ptrace.h>
 -#endif
 -#include "sme.h"
 -
@@ -786,6 +811,10 @@ index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f7
 -enum {
 -	REGSET_TLS = REGSET_FP + 1,
 -	REGSET_SYSTEM_CALL,
+-#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
+-	REGSET_PAC_MASK,
+-	REGSET_PAC_ENABLED_KEYS,
+-#endif
 -#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
 -	REGSET_TAGGED_ADDR_CTRL,
 -#endif
@@ -935,7 +964,7 @@ index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f7
  	return 0;
  }
  
-@@ -116,8 +135,10 @@ long subarch_ptrace(struct task_struct *child, long request,
+@@ -122,8 +135,10 @@ long subarch_ptrace(struct task_struct *child, long request,
  static int genregs_get(struct task_struct *target,
  		       const struct user_regset *regset, struct membuf to)
  {
@@ -948,7 +977,7 @@ index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f7
  	return 0;
  }
  
-@@ -126,27 +147,21 @@ static int genregs_set(struct task_struct *target,
+@@ -132,27 +147,21 @@ static int genregs_set(struct task_struct *target,
  		       unsigned int pos, unsigned int count,
  		       const void *kbuf, const void __user *ubuf)
  {
@@ -985,7 +1014,7 @@ index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f7
  	return 0;
  }
  
-@@ -156,98 +171,10 @@ static int fpregs_set(struct task_struct *target,
+@@ -162,140 +171,10 @@ static int fpregs_set(struct task_struct *target,
  		      const void *kbuf, const void __user *ubuf)
  {
  	return user_regset_copyin(&pos, &count, &kbuf, &ubuf,
@@ -1002,8 +1031,9 @@ index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f7
 -		return membuf_store(&to,
 -				    uml_arm64_sme_registers(target)->tpidr2);
 -	return membuf_zero(&to, sizeof(u64));
--}
--
++		target->thread.regs.regs.fp, 0, host_fp_size);
+ }
+ 
 -static int tls_set(struct task_struct *target,
 -		   const struct user_regset *regset, unsigned int pos,
 -		   unsigned int count, const void *kbuf,
@@ -1022,9 +1052,8 @@ index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f7
 -	if (uml_arm64_sme_vl)
 -		uml_arm64_sme_registers(target)->tpidr2 = tls[1];
 -	return 0;
-+		target->thread.regs.regs.fp, 0, host_fp_size);
- }
- 
+-}
+-
 -/* NT_ARM_SYSTEM_CALL, as native: the number of the system call the task is
 - * in, which a tracer changes at an entry stop to run another call, or to -1
 - * to skip it and leave x0 as it stands. */
@@ -1081,12 +1110,54 @@ index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f7
 -}
 -#endif
 -
+-#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
+-extern unsigned long darwin_uml_guest_top_byte_ignore(void);
+-
+-static int pac_mask_get(struct task_struct *target,
+-			const struct user_regset *regset, struct membuf to)
+-{
+-	const u64 high = GENMASK_ULL(63, 56);
+-	const u64 low = GENMASK_ULL(54, ilog2(UML_DARWIN_GUEST_ADDRESS_LIMIT));
+-	struct user_pac_mask masks = {
+-		.data_mask = low,
+-		.insn_mask = high | low,
+-	};
+-
+-	/* Bit 55 selects the address range. Only data accesses can ignore
+-	 * the top byte, which then contains a tag rather than PAC bits. */
+-	if (!darwin_uml_guest_top_byte_ignore())
+-		masks.data_mask |= high;
+-	return membuf_write(&to, &masks, sizeof(masks));
+-}
+-
+-static int pac_enabled_keys_get(struct task_struct *target,
+-				const struct user_regset *regset,
+-				struct membuf to)
+-{
+-	return membuf_store(&to, 0UL);
+-}
+-
+-static int pac_enabled_keys_set(struct task_struct *target,
+-				const struct user_regset *regset,
+-				unsigned int pos, unsigned int count,
+-				const void *kbuf, const void __user *ubuf)
+-{
+-	unsigned long enabled = 0;
+-	int ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &enabled,
+-				    0, sizeof(enabled));
+-
+-	if (ret)
+-		return ret;
+-	return uml_arm64_pac_set_enabled_keys(target, 0, enabled);
+-}
+-#endif
+-
 -static const struct user_regset uml_arm64_regsets[] = {
 +static const struct user_regset uml_x86_64_regsets[] = {
  	[REGSET_GENERAL] = {
  		USER_REGSET_NOTE_TYPE(PRSTATUS),
  		.n = sizeof(struct user_regs_struct) / sizeof(unsigned long),
-@@ -264,91 +191,17 @@ static const struct user_regset uml_arm64_regsets[] = {
+@@ -312,108 +191,17 @@ static const struct user_regset uml_arm64_regsets[] = {
  		.regset_get = fpregs_get,
  		.set = fpregs_set,
  	},
@@ -1106,6 +1177,23 @@ index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f7
 -		.regset_get = uml_arm64_system_call_get,
 -		.set = uml_arm64_system_call_set,
 -	},
+-#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
+-	[REGSET_PAC_MASK] = {
+-		USER_REGSET_NOTE_TYPE(ARM_PAC_MASK),
+-		.n = sizeof(struct user_pac_mask) / sizeof(u64),
+-		.size = sizeof(u64),
+-		.align = sizeof(u64),
+-		.regset_get = pac_mask_get,
+-	},
+-	[REGSET_PAC_ENABLED_KEYS] = {
+-		USER_REGSET_NOTE_TYPE(ARM_PAC_ENABLED_KEYS),
+-		.n = 1,
+-		.size = sizeof(unsigned long),
+-		.align = sizeof(unsigned long),
+-		.regset_get = pac_enabled_keys_get,
+-		.set = pac_enabled_keys_set,
+-	},
+-#endif
 -#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
 -	[REGSET_TAGGED_ADDR_CTRL] = {
 -		USER_REGSET_NOTE_TYPE(ARM_TAGGED_ADDR_CTRL),
@@ -1185,10 +1273,10 @@ index 3c972ab22c74179fdb56ab2d0e80038fc567cc17..9b5193e03c41bc20f551bb236f9d96f7
 +	return &uml_x86_64_view;
  }
 diff --git a/arch/arm64/um/shared/sysdep/ptrace.h b/arch/arm64/um/shared/sysdep/ptrace.h
-index 977ed7b1df90a8da0b90cfef6a2aae70bd61019e..d233d6e25a6672ef1f94c0df52d51b1be3d230de 100644
+index 1c82f4b349cbf7426bb944f8903b8667085a3f35..04e2fecb1c4fa74bb31a4909df942b67bf01ce20 100644
 --- a/arch/arm64/um/shared/sysdep/ptrace.h
 +++ b/arch/arm64/um/shared/sysdep/ptrace.h
-@@ -22,45 +22,25 @@
+@@ -22,43 +22,25 @@
  #define UPT_IP(regs) REGS_IP((regs)->gp)
  #define UPT_PSTATE(regs) REGS_PSTATE((regs)->gp)
  
@@ -1226,11 +1314,9 @@ index 977ed7b1df90a8da0b90cfef6a2aae70bd61019e..d233d6e25a6672ef1f94c0df52d51b1b
 -/*
 - * As in el0_svc_common(), the system call number is an int and -1
 - * (NO_SYSCALL) is the one number handle_syscall() presets x0 for.  A tracer
-- * or seccomp that sets it skips the call and leaves x0 as it wrote it; any
-- * other number the kernel has no call for returns -ENOSYS.
+- * or seccomp that sets it skips the call and leaves x0 as it wrote it.
 - */
 -#define UPT_SYSCALL_PRESET_ENOSYS(regs) ((int)UPT_SYSCALL_NR(regs) == -1)
--#define UPT_SYSCALL_REPORT_ENOSYS(regs, nr) ((nr) != -1)
 +enum uml_x86_64_register {
 +	UML_X86_64_RAX,
 +	UML_X86_64_RCX,
@@ -1253,7 +1339,7 @@ index 977ed7b1df90a8da0b90cfef6a2aae70bd61019e..d233d6e25a6672ef1f94c0df52d51b1b
  
  struct uml_pt_regs {
  	unsigned long gp[MAX_REG_NR];
-@@ -85,70 +65,135 @@ struct uml_pt_regs {
+@@ -83,7 +65,8 @@ struct uml_pt_regs {
  	unsigned long compat_tls[3][2];
  	/*
  	 * TPIDRURO of an AArch32 task, in bits 31:0, which the host reads and
@@ -1262,6 +1348,8 @@ index 977ed7b1df90a8da0b90cfef6a2aae70bd61019e..d233d6e25a6672ef1f94c0df52d51b1b
 +	 * bridge ABI.
  	 */
  	unsigned long tpidrro;
+ 	/* Generic PAuth key, inherited with the task register prefix. */
+@@ -91,64 +74,125 @@ struct uml_pt_regs {
  	unsigned long fp[];
  };
  
@@ -1372,11 +1460,6 @@ index 977ed7b1df90a8da0b90cfef6a2aae70bd61019e..d233d6e25a6672ef1f94c0df52d51b1b
 - * AArch32 task's pc (armv8_deprecated.c): it is not one the kernel emulates
 - * here, so the task gets SIGILL; it was emulated and the pc is past it; or
 - * it raised a signal itself and left the pc at the instruction.
-- */
--#define UML_ARM64_A32_UNDEFINED 0
--#define UML_ARM64_A32_RETIRED 1
--#define UML_ARM64_A32_SIGNALLED 2
--extern int uml_arm64_aarch32_emulate(struct uml_pt_regs *regs);
 +#define UPT_SYSCALL_ARCH_NR(regs) upt_syscall_arch_nr(regs)
 +
 +static inline unsigned long *
@@ -1405,16 +1488,8 @@ index 977ed7b1df90a8da0b90cfef6a2aae70bd61019e..d233d6e25a6672ef1f94c0df52d51b1b
 +
 +static inline void upt_save_original_syscall(struct uml_pt_regs *regs)
 +{
-+	unsigned int argument;
-+
-+	if (upt_x86_64_compat_syscall(regs)) {
-+		UPT_X86_64(regs, UML_X86_64_RAX) =
-+			(unsigned int)UPT_X86_64(regs, UML_X86_64_RAX);
-+		for (argument = 0; argument < 6; argument++)
-+			*upt_syscall_argument(regs, argument) =
-+				(unsigned int)*upt_syscall_argument(regs, argument);
-+	}
-+	regs->orig_x0 = UPT_X86_64(regs, UML_X86_64_RAX);
++	/* A 32-bit call's number is the low half of RAX, as Linux's orig_ax. */
++	regs->orig_x0 = upt_syscall_arch_nr(regs);
 +}
 +
 +#define UPT_SAVE_ORIGINAL_SYSCALL(regs) upt_save_original_syscall(regs)
@@ -1425,6 +1500,15 @@ index 977ed7b1df90a8da0b90cfef6a2aae70bd61019e..d233d6e25a6672ef1f94c0df52d51b1b
 +}
 +
 +#define UPT_SYSCALL_ROLLBACK(regs) upt_syscall_rollback(regs)
++
++/* A number set by PTRACE_SET_SYSCALL_INFO is what a rollback leaves in RAX, as
++ * x86 Linux's syscall_set_nr() writes orig_ax.
+  */
+-#define UML_ARM64_A32_UNDEFINED 0
+-#define UML_ARM64_A32_RETIRED 1
+-#define UML_ARM64_A32_SIGNALLED 2
+-extern int uml_arm64_aarch32_emulate(struct uml_pt_regs *regs);
++#define UPT_SYSCALL_SET_ORIGINAL(regs, nr) ((regs)->orig_x0 = (long)(nr))
 +
 +#define EMPTY_UML_PT_REGS { }
 +#define UPT_SYSCALL_NR(regs) ((regs)->syscall)
@@ -1438,7 +1522,7 @@ index 977ed7b1df90a8da0b90cfef6a2aae70bd61019e..d233d6e25a6672ef1f94c0df52d51b1b
  extern unsigned long host_fp_size;
  extern int arch_init_registers(int pid);
 diff --git a/arch/arm64/um/signal.c b/arch/arm64/um/signal.c
-index 446a558b37797739112838c80c93b3928f8c700f..775f7b80119886229c864f2b7dd16f9b57b836ba 100644
+index c7e71b3e3c7a689420a29ed9897248f7d0b3e46a..8171dee18a02521e3b0f88845334bc5cc1232531 100644
 --- a/arch/arm64/um/signal.c
 +++ b/arch/arm64/um/signal.c
 @@ -1,9 +1,6 @@
@@ -2066,7 +2150,7 @@ index 446a558b37797739112838c80c93b3928f8c700f..775f7b80119886229c864f2b7dd16f9b
  
  	if (ksig->ka.sa.sa_flags & SA_RESTORER)
  		restorer = (unsigned long)ksig->ka.sa.sa_restorer;
-@@ -219,33 +473,63 @@ int setup_signal_stack_si(unsigned long stack_top, struct ksignal *ksig,
+@@ -219,36 +473,66 @@ int setup_signal_stack_si(unsigned long stack_top, struct ksignal *ksig,
  	else
  		return 1;
  #endif
@@ -2130,6 +2214,9 @@ index 446a558b37797739112838c80c93b3928f8c700f..775f7b80119886229c864f2b7dd16f9b
 +	unsigned long sp = UPT_X86_64(&regs->regs, UML_X86_64_RSP);
  	sigset_t set;
  
+ 	/* The handler's own calls are not for restart_syscall to continue. */
+ 	current->restart_block.fn = do_no_restart_syscall;
+ 
 -	if (PT_REGS_SP(regs) & 15)
 -		goto bad_frame;
 -	frame = (void __user *)PT_REGS_SP(regs);
@@ -2174,10 +2261,10 @@ index 067f7d4b40e61f4b91382dd604c999a96ffefd13..cfbf7f47ac4cd06b5ec5c20b664c59ff
  
 diff --git a/arch/arm64/um/x86_64_syscalls.c b/arch/arm64/um/x86_64_syscalls.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..080245ce771a548546b79b6139a60b036d418907
+index 0000000000000000000000000000000000000000..cf4d29369cd011192cc1cd50b8eea8077e05caaa
 --- /dev/null
 +++ b/arch/arm64/um/x86_64_syscalls.c
-@@ -0,0 +1,806 @@
+@@ -0,0 +1,808 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +#include <linux/errno.h>
@@ -2633,7 +2720,8 @@ index 0000000000000000000000000000000000000000..080245ce771a548546b79b6139a60b03
 +	const char __user *path2 =
 +		(const char __user *)arg2;
 +
-+	switch (UPT_SYSCALL_NR(regs)) {
++	/* The number is an int, as on x86: the same calls as the table's. */
++	switch ((int)UPT_SYSCALL_NR(regs)) {
 +	case 2:
 +		*result = uml_x86_64_openat(AT_FDCWD, path1, arg2, arg3);
 +		break;
@@ -2926,8 +3014,8 @@ index 0000000000000000000000000000000000000000..080245ce771a548546b79b6139a60b03
 +
 +long uml_x86_64_arch_prctl(struct uml_pt_regs *regs)
 +{
-+	unsigned long operation = UPT_SYSCALL_ARG1(regs);
-+	unsigned long address = UPT_SYSCALL_ARG2(regs);
++	unsigned long operation = UML_SYSCALL_ARG(regs, UPT_SYSCALL_ARG1(regs));
++	unsigned long address = UML_SYSCALL_ARG(regs, UPT_SYSCALL_ARG2(regs));
 +
 +	switch (operation) {
 +	case UML_ARCH_SET_FS:
@@ -2980,7 +3068,8 @@ index 0000000000000000000000000000000000000000..080245ce771a548546b79b6139a60b03
 +
 +	if (result)
 +		return result;
-+	name = (struct new_utsname __user *)UPT_SYSCALL_ARG1(regs);
++	name = (struct new_utsname __user *)
++		UML_SYSCALL_ARG(regs, UPT_SYSCALL_ARG1(regs));
 +	return copy_to_user(name->machine, machine, sizeof(machine)) ?
 +		-EFAULT : 0;
 +}
@@ -3023,10 +3112,20 @@ index 0000000000000000000000000000000000000000..eee25b1ba9e6fc18f88a0f1312f76d25
 +#undef __SYSCALL
 +#undef __SYSCALL_NORETURN
 diff --git a/arch/um/include/asm/syscall-generic.h b/arch/um/include/asm/syscall-generic.h
-index bdc58cc1bded808980bea44f8f0eec6619cf5d4f..bfbb6178818d74edd57d3a4c11349182a52fb20e 100644
+index bdc58cc1bded808980bea44f8f0eec6619cf5d4f..c00107535dac3379a4abdf00f12f111d102a74bf 100644
 --- a/arch/um/include/asm/syscall-generic.h
 +++ b/arch/um/include/asm/syscall-generic.h
-@@ -71,7 +71,7 @@ static inline void syscall_get_arguments(struct task_struct *task,
+@@ -38,6 +38,9 @@ static inline int syscall_get_nr(struct task_struct *task, struct pt_regs *regs)
+ static inline void syscall_set_nr(struct task_struct *task, struct pt_regs *regs, int nr)
+ {
+ 	PT_REGS_SYSCALL_NR(regs) = nr;
++#ifdef UPT_SYSCALL_SET_ORIGINAL
++	UPT_SYSCALL_SET_ORIGINAL(&regs->regs, nr);
++#endif
+ }
+ 
+ static inline void syscall_rollback(struct task_struct *task,
+@@ -71,7 +74,7 @@ static inline void syscall_get_arguments(struct task_struct *task,
  					 struct pt_regs *regs,
  					 unsigned long *args)
  {
@@ -3036,7 +3135,7 @@ index bdc58cc1bded808980bea44f8f0eec6619cf5d4f..bfbb6178818d74edd57d3a4c11349182
  	*args++ = UPT_SYSCALL_ENTRY_ARG1(r);
  	*args++ = UPT_SYSCALL_ARG2(r);
 diff --git a/arch/um/kernel/exec.c b/arch/um/kernel/exec.c
-index 4809ef1346de85e2dd9d082bfcaff912f33b2ea3..f9036e4c308119c8829f14bdc53758fb0af1440a 100644
+index a8358f6c2dd8c635b2dde04aa2be1a2cf03a508b..fff132a5e0c76dcba8ee67229f0c047aa82d4e4f 100644
 --- a/arch/um/kernel/exec.c
 +++ b/arch/um/kernel/exec.c
 @@ -38,7 +38,12 @@ void flush_thread(void)
@@ -3053,10 +3152,31 @@ index 4809ef1346de85e2dd9d082bfcaff912f33b2ea3..f9036e4c308119c8829f14bdc53758fb
  	       sizeof(current_pt_regs()->regs.compat_tls));
  	current_pt_regs()->regs.tpidrro = 0;
 diff --git a/arch/um/kernel/skas/syscall.c b/arch/um/kernel/skas/syscall.c
-index 99cad951786d0aba68089f899382af1aa9434975..1309cdaa33ac42c16fc89916d61d7cb64690347e 100644
+index 3941dc07303df9bd5a12ac580edaf32359fe3351..0963a09f59ed7db83a0c1d112f7c04a8607bf7d5 100644
 --- a/arch/um/kernel/skas/syscall.c
 +++ b/arch/um/kernel/skas/syscall.c
-@@ -65,6 +65,7 @@ void handle_syscall(struct uml_pt_regs *r)
+@@ -26,6 +26,9 @@
+  * Each takes the task's struct uml_pt_regs.
+  *
+  * The number itself comes from UPT_SYSCALL_ARCH_NR().
++ *
++ * A port whose calls do not all take whole argument registers also defines
++ * UML_SYSCALL_ARG(r, value): what the call gets of an argument register.
+  */
+ #ifndef UML_SYSCALL_TABLE
+ #define UML_SYSCALL_TABLE(r) sys_call_table
+@@ -34,6 +37,10 @@
+ #define UML_SYSCALL_OUT_OF_TABLE(r, nr) (-ENOSYS)
+ #endif
+ 
++#ifndef UML_SYSCALL_ARG
++#define UML_SYSCALL_ARG(r, value) ((void)(r), (value))
++#endif
++
+ #ifndef UPT_SYSCALL_ARCH_NR
+ #define UPT_SYSCALL_ARCH_NR(regs) PT_SYSCALL_NR((regs)->gp)
+ #endif
+@@ -60,6 +67,7 @@ void handle_syscall(struct uml_pt_regs *r)
  {
  	struct pt_regs *regs = container_of(r, struct pt_regs, regs);
  	int syscall;
@@ -3064,7 +3184,7 @@ index 99cad951786d0aba68089f899382af1aa9434975..1309cdaa33ac42c16fc89916d61d7cb6
  
  	/* Initialize the syscall number and default return value. */
  	UPT_SYSCALL_NR(r) = UPT_SYSCALL_ARCH_NR(r);
-@@ -79,6 +80,21 @@ void handle_syscall(struct uml_pt_regs *r)
+@@ -74,6 +82,21 @@ void handle_syscall(struct uml_pt_regs *r)
  		goto out;
  
  	syscall = UPT_SYSCALL_NR(r);
@@ -3086,12 +3206,23 @@ index 99cad951786d0aba68089f899382af1aa9434975..1309cdaa33ac42c16fc89916d61d7cb6
  
  	/*
  	 * If no time passes, then sched_yield may not actually yield, causing
-@@ -103,6 +119,9 @@ void handle_syscall(struct uml_pt_regs *r)
- 					UPT_SYSCALL_ARG4(&regs->regs),
- 					UPT_SYSCALL_ARG5(&regs->regs),
- 					UPT_SYSCALL_ARG6(&regs->regs));
-+		if ((!compat && UPT_SYSCALL_NR(r) == 63) ||
-+		    (compat && UPT_SYSCALL_NR(r) == 122))
+@@ -93,12 +116,14 @@ void handle_syscall(struct uml_pt_regs *r)
+ 		unsigned long ret;
+ 		const sys_call_ptr_t *table = UML_SYSCALL_TABLE(r);
+ 
+-		ret = (*table[syscall])(UPT_SYSCALL_ARG1(&regs->regs),
+-					UPT_SYSCALL_ARG2(&regs->regs),
+-					UPT_SYSCALL_ARG3(&regs->regs),
+-					UPT_SYSCALL_ARG4(&regs->regs),
+-					UPT_SYSCALL_ARG5(&regs->regs),
+-					UPT_SYSCALL_ARG6(&regs->regs));
++		ret = (*table[syscall])(UML_SYSCALL_ARG(r, UPT_SYSCALL_ARG1(r)),
++					UML_SYSCALL_ARG(r, UPT_SYSCALL_ARG2(r)),
++					UML_SYSCALL_ARG(r, UPT_SYSCALL_ARG3(r)),
++					UML_SYSCALL_ARG(r, UPT_SYSCALL_ARG4(r)),
++					UML_SYSCALL_ARG(r, UPT_SYSCALL_ARG5(r)),
++					UML_SYSCALL_ARG(r, UPT_SYSCALL_ARG6(r)));
++		if ((!compat && syscall == 63) || (compat && syscall == 122))
 +			ret = uml_x86_64_fixup_uname(r, ret);
  
  		PT_REGS_SET_SYSCALL_RETURN(regs, ret);
@@ -3111,10 +3242,10 @@ index 4f6054efa435cad2ef29cb147806058cff96109e..5e9fd804f83a415c87a74bffca82986c
  		printk(KERN_ERR "Attempted to relay unknown signal %d (si_code = %d) with errno %d\n",
  		       sig, code, err);
 diff --git a/arch/um/os-Darwin/skas/process.c b/arch/um/os-Darwin/skas/process.c
-index 922bba7dd13a2fc9cc86ef2388fae4369bd80924..75091df1b171906e6b18a402da77ed221fcde2b0 100644
+index b5c8b342ddd0d7ba690ea57ae5cf82599696c149..ded61771c1902f4f8a797d202952bab8e58028da 100644
 --- a/arch/um/os-Darwin/skas/process.c
 +++ b/arch/um/os-Darwin/skas/process.c
-@@ -85,12 +85,24 @@ _Static_assert(UML_ARM64_SME_P_OFFSET(64, 3) ==
+@@ -88,12 +88,24 @@ _Static_assert(UML_ARM64_SME_P_OFFSET(64, 3) ==
  #define DARWIN_GUEST_SIGBUS 7
  /* Linux asm-generic/siginfo.h values differ from Darwin's floating-point
   * si_code values, so keep the guest ABI numbers explicit at this boundary. */
@@ -3139,7 +3270,7 @@ index 922bba7dd13a2fc9cc86ef2388fae4369bd80924..75091df1b171906e6b18a402da77ed22
  /* PSTATE.SS, and the ESR exception class of the software-step exception it
   * raises: the engine retires one instruction and reports that class. */
  #define DARWIN_GUEST_PSTATE_SS (1UL << 21)
-@@ -387,6 +399,39 @@ static int floating_point_signal_code(unsigned int syndrome)
+@@ -390,6 +402,39 @@ static int floating_point_signal_code(unsigned int syndrome)
  	return DARWIN_GUEST_FPE_FLTUNK;
  }
  
@@ -3179,7 +3310,7 @@ index 922bba7dd13a2fc9cc86ef2388fae4369bd80924..75091df1b171906e6b18a402da77ed22
  void userspace(struct uml_pt_regs *registers)
  {
  	/* Deliver the host timer only at kernel/guest boundaries.  Allowing a
-@@ -490,7 +535,7 @@ void userspace(struct uml_pt_regs *registers)
+@@ -493,7 +538,7 @@ void userspace(struct uml_pt_regs *registers)
  			if (registers->svcr & UML_ARM64_SVCR_SM)
  				uml_arm64_sme_syscall_enter();
  #endif
@@ -3188,7 +3319,7 @@ index 922bba7dd13a2fc9cc86ef2388fae4369bd80924..75091df1b171906e6b18a402da77ed22
  			handle_syscall(registers);
  			/* copy_mm() records the parent's COW protection changes in
  			 * UML's normal TLB synchronization state.  The next userspace
-@@ -524,6 +569,10 @@ void userspace(struct uml_pt_regs *registers)
+@@ -527,6 +572,10 @@ void userspace(struct uml_pt_regs *registers)
  				if (retry > 0)
  					break;
  			}
@@ -3199,7 +3330,7 @@ index 922bba7dd13a2fc9cc86ef2388fae4369bd80924..75091df1b171906e6b18a402da77ed22
  			segv(registers->faultinfo, UPT_IP(registers), 1,
  			     registers, NULL);
  			if (fault >= 4096 && uml_darwin_guest_range(fault, 1)) {
-@@ -561,13 +610,24 @@ void userspace(struct uml_pt_regs *registers)
+@@ -564,13 +613,24 @@ void userspace(struct uml_pt_regs *registers)
  		case DARWIN_UML_EVENT_FLOATING_POINT_TRAP:
  		{
  			siginfo_t signal_info = { 0 };
@@ -3224,7 +3355,7 @@ index 922bba7dd13a2fc9cc86ef2388fae4369bd80924..75091df1b171906e6b18a402da77ed22
  			signal_info.si_addr = (void *)UPT_IP(registers);
  			registers->is_user = 1;
  			block_signals_trace();
-@@ -590,7 +650,14 @@ void userspace(struct uml_pt_regs *registers)
+@@ -593,7 +653,14 @@ void userspace(struct uml_pt_regs *registers)
  			 */
  			registers->faultinfo.error_code = 0;
  			registers->faultinfo.cr2 = UPT_IP(registers);
@@ -3239,7 +3370,7 @@ index 922bba7dd13a2fc9cc86ef2388fae4369bd80924..75091df1b171906e6b18a402da77ed22
  #ifdef CONFIG_UML_ARM64_AARCH32
  			if (UPT_AARCH32(registers)) {
  				/* The three encodings a debugger plants on an
-@@ -684,16 +751,52 @@ void userspace(struct uml_pt_regs *registers)
+@@ -687,16 +754,52 @@ void userspace(struct uml_pt_regs *registers)
  			int stepped = registers->faultinfo.trap_no ==
  				DARWIN_GUEST_SOFTWARE_STEP;
  
@@ -3295,10 +3426,10 @@ index 922bba7dd13a2fc9cc86ef2388fae4369bd80924..75091df1b171906e6b18a402da77ed22
  			unblock_signals_trace();
  			registers->is_user = 0;
 diff --git a/fs/eventpoll.c b/fs/eventpoll.c
-index 1c31ee84dbe5926c8e0a46e3b244bd997abeee69..d0eb6bb80c8e44a696c333a28623603352407af8 100644
+index 25eaddff35700c7a66c6d3fea9bb4a181cd4fa03..5e6a02a25f105eefb383e6aa33d56d84e67820fa 100644
 --- a/fs/eventpoll.c
 +++ b/fs/eventpoll.c
-@@ -2675,7 +2675,7 @@ static int ep_check_params(struct file *file, struct epoll_event __user *evs,
+@@ -2690,7 +2690,7 @@ static int ep_check_params(struct file *file, struct epoll_event __user *evs,
  		return -EINVAL;
  
  	/* Verify that the area passed by the user is writeable */
@@ -3308,10 +3439,10 @@ index 1c31ee84dbe5926c8e0a46e3b244bd997abeee69..d0eb6bb80c8e44a696c333a286236033
  
  	/*
 diff --git a/fs/open.c b/fs/open.c
-index 3d64372ecc675e4795eb0a0deda10f8f67b95640..177008de5fc5f3c1f8d10beb6ec4e2dbfdf90268 100644
+index 3d5ff8f58d5c915fe9d10f60a10ae4744b67eab0..bcac68bcb49b09c7d76002186b7f7a044774e77f 100644
 --- a/fs/open.c
 +++ b/fs/open.c
-@@ -1417,8 +1417,8 @@ struct file *file_open_root(const struct path *root,
+@@ -1418,8 +1418,8 @@ struct file *file_open_root(const struct path *root,
  }
  EXPORT_SYMBOL(file_open_root);
  
@@ -3364,10 +3495,10 @@ index ccb478eb174bc2e4454cee59f805f10cfd5bb5fb..806560152b8bf754375a705a0854504c
  
  #endif /* #ifndef _LINUX_EVENTPOLL_H */
 diff --git a/include/linux/fs.h b/include/linux/fs.h
-index 55ecd9d26b4fbb8a1db61c86ad86b68b15d525a7..ac14df2cac73f8b84b20054b1c056846b43d8733 100644
+index e5e36d0bc9c48318e6949be04cc4b3862d2aa4ed..d3a21856c5f1513f17d9079f33379fa652214cef 100644
 --- a/include/linux/fs.h
 +++ b/include/linux/fs.h
-@@ -2878,6 +2878,8 @@ extern int vfs_fallocate(struct file *file, int mode, loff_t offset,
+@@ -2962,6 +2962,8 @@ extern int vfs_fallocate(struct file *file, int mode, loff_t offset,
  			loff_t len);
  int do_sys_open(int dfd, const char __user *filename, int flags,
  		umode_t mode);

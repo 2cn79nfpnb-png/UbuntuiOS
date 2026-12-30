@@ -4,13 +4,11 @@ import AndariumCore
 import SwiftUI
 import UIKit
 
-/// What the resolution row and its sheet say. The written resolution has
-/// no-break spaces and is the same in every language; VoiceOver reads "×" as
+/// What Display says of the resolution. The written resolution has no-break
+/// spaces and is the same in every language; VoiceOver reads "×" as
 /// "multiplied by", so its words are "by".
 enum ResolutionWords {
     static let title = String(localized: "Resolution")
-    static let change = String(localized: "Change")
-    static let changeAccessibility = String(localized: "Change resolution")
     static let native = String(localized: "Native")
     static let fastest = String(localized: "Fastest")
 
@@ -38,22 +36,9 @@ enum ResolutionWords {
     }
 
     /// Words joined by a no-break space and a middle dot, so a line breaks
-    /// before the dot and not after it.
+    /// after the dot and not before it.
     static func joined(_ parts: [String]) -> String {
-        parts.joined(separator: "\u{00A0}\u{00B7} ")
-    }
-
-    /// The row's line under its title: "1206 × 2334 · Native", the end's name
-    /// only where the choice is an end. Not yet known: a blank that holds the
-    /// line's height.
-    static func summary(layout: GuestDisplayLayout?, end: ResolutionChoices.End?) -> String {
-        guard let layout else { return "\u{00A0}" }
-        return joined([pixels(layout)] + [end.map(name(of:))].compactMap { $0 })
-    }
-
-    /// What VoiceOver reads for the row.
-    static func spokenSummary(layout: GuestDisplayLayout?, end: ResolutionChoices.End?) -> String {
-        ([title] + [layout.map(spokenPixels), end.map(name(of:))].compactMap { $0 }).joined(separator: ", ")
+        MixedDirectionText.line(parts, separator: "\u{00A0}\u{00B7} ")
     }
 
     /// A choice's line in the sheet: the density, then the end's name where
@@ -65,119 +50,6 @@ enum ResolutionWords {
     /// What VoiceOver reads for a choice.
     static func spokenChoice(layout: GuestDisplayLayout?, dotsPerInch: Int, end: ResolutionChoices.End?) -> String {
         ([layout.map(spokenPixels), dpi(dotsPerInch), end.map(name(of:))].compactMap { $0 }).joined(separator: ", ")
-    }
-}
-
-/// The resolution, as a row of Guest system in the shape of its others: the
-/// resolution the guest will get, with Change opening the list of every
-/// choice. With one choice there is nothing to change, and the capsule dims.
-struct ResolutionRow: View {
-    static let symbol = "squareshape.split.3x3"
-
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        let choices = model.resolutionChoices
-        let end = choices.end(at: model.resolutionIndex)
-        let layout = model.resolutionLayout
-        SystemRow(
-            symbol: Self.symbol, title: ResolutionWords.title,
-            subtitle: ResolutionWords.summary(layout: layout, end: end),
-            spoken: ResolutionWords.spokenSummary(layout: layout, end: end),
-            button: SystemRowButton(
-                title: ResolutionWords.change, identifier: "home-resolution-change",
-                accessibilityName: ResolutionWords.changeAccessibility, isEnabled: choices.hasChoice,
-                action: { model.sheet = .resolution }
-            )
-        )
-        .id("resolution")
-    }
-}
-
-/// Change on the resolution row: every choice, the sharpest first, with its
-/// resolution and its density. Save keeps the one ticked; it takes effect
-/// when the guest next starts.
-struct ResolutionSheet: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
-    @State private var draft: Int?
-
-    var body: some View {
-        let choices = model.resolutionChoices
-        let current = model.resolutionIndex
-        let chosen = draft ?? current
-        let order = Array((0..<choices.count).reversed())
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 0) {
-                    ForEach(order, id: \.self) { index in
-                        if index != order.first { Divider().padding(.leading, 54) }
-                        Button { draft = index } label: { row(index, selected: index == chosen) }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(
-                                ResolutionWords.spokenChoice(
-                                    layout: model.resolutionLayout(at: index),
-                                    dotsPerInch: Self.dotsPerInch(choices, index), end: choices.end(at: index)))
-                            .accessibilityAddTraits(index == chosen ? .isSelected : [])
-                            .accessibilityIdentifier("resolution-choice-\(index)")
-                    }
-                }
-                .glassEffect(.regular, in: .rect(cornerRadius: 26))
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
-            }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle(ResolutionWords.title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", role: .cancel) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        if let draft { model.chooseResolution(choices.scale(at: draft)) }
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                    .disabled(draft == nil || draft == current)
-                    .accessibilityIdentifier("resolution-save")
-                }
-            }
-        }
-        .presentationDetents([.height(height(of: choices))])
-        .presentationSizing(FixedSheetSizing(width: 540, height: height(of: choices) + 10))
-    }
-
-    /// A row is 61 points, and the bar and the margins 72.
-    private func height(of choices: ResolutionChoices) -> CGFloat { CGFloat(choices.count) * 61 + 72 }
-
-    private static func dotsPerInch(_ choices: ResolutionChoices, _ index: Int) -> Int {
-        let scale = choices.scale(at: index)
-        return GuestDisplayLayout.dotsPerInch(factor: scale.resolved(nativeScale: choices.nativeScale) ?? 1)
-    }
-
-    private func row(_ index: Int, selected: Bool) -> some View {
-        let choices = model.resolutionChoices
-        let layout = model.resolutionLayout(at: index)
-        return HStack(spacing: 12) {
-            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                .font(.title3)
-                .foregroundStyle(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.tertiary))
-                .frame(width: 26)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(layout.map(ResolutionWords.pixels) ?? "\u{2014}")
-                    .monospacedDigit()
-                Text(ResolutionWords.caption(dotsPerInch: Self.dotsPerInch(choices, index), end: choices.end(at: index)))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .frame(minHeight: 60)
-        .contentShape(.rect)
     }
 }
 
@@ -207,11 +79,13 @@ struct DisplayAreaProbe: View {
                 WindowReader {
                     window = $0
                     model.screenDidChange(
-                        nativeScale: $0.nativeScale, maximumFramesPerSecond: $0.maximumFramesPerSecond)
+                        nativeScale: $0.nativeScale, maximumFramesPerSecond: $0.maximumFramesPerSecond,
+                        displayGamutIsP3: $0.displayGamutIsP3)
                     publish()
                 }
             }
             .onChange(of: model.statedGuestSize) { publish() }
+            .onChange(of: model.keyBarGivesRoom) { publish() }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }
@@ -230,8 +104,9 @@ struct DisplayAreaProbe: View {
             return
         }
         model.displayPointsDidChange(
-            SessionDisplayArea.size(
-                home: size, topInset: window.topInset, bottomInset: window.bottomInset, isPhone: window.isPhone))
+            model.sizeLessKeyBar(
+                SessionDisplayArea.size(
+                    home: size, topInset: window.topInset, bottomInset: window.bottomInset, isPhone: window.isPhone)))
     }
 }
 
@@ -240,9 +115,15 @@ struct WindowReading: Equatable {
     var nativeScale = 1.0
     /// The most frames a second the window's screen shows.
     var maximumFramesPerSecond = 60
+    /// The window's screen has a Display P3 gamut.
+    var displayGamutIsP3 = false
     var topInset: CGFloat = 0
     var bottomInset: CGFloat = 0
     var isPhone = false
+
+    /// Whether a screen of this gamut shows Display P3: the P3 gamut and no other; a screen that does not say is
+    /// a standard one. Every read of a screen's gamut goes through it.
+    static func showsDisplayP3(_ gamut: UIDisplayGamut) -> Bool { gamut == .P3 }
 }
 
 private struct WindowReader: UIViewRepresentable {
@@ -264,6 +145,21 @@ private final class WindowReadingView: UIView {
     var report: (@MainActor (WindowReading) -> Void)?
     private var reported: WindowReading?
 
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        // A screen's gamut can change under the window (the display's colour mode, an external display's
+        // profile) without the window moving: the reading follows the trait, so that the offer of wide
+        // color and the choice a start asks with are the screen's now.
+        registerForTraitChanges([UITraitDisplayGamut.self]) { (view: WindowReadingView, _) in
+            view.update()
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         update()
@@ -284,6 +180,7 @@ private final class WindowReadingView: UIView {
         let reading = WindowReading(
             nativeScale: Double(scene.screen.nativeScale),
             maximumFramesPerSecond: scene.screen.maximumFramesPerSecond,
+            displayGamutIsP3: WindowReading.showsDisplayP3(scene.screen.traitCollection.displayGamut),
             topInset: window.safeAreaInsets.top, bottomInset: window.safeAreaInsets.bottom,
             isPhone: UIDevice.current.userInterfaceIdiom == .phone)
         guard reading != reported else { return }

@@ -2,11 +2,8 @@
 #include "nv12_transform.hpp"
 
 #include <algorithm>
-#include <cstring>
-
-#if defined(__ARM_NEON)
 #include <arm_neon.h>
-#endif
+#include <cstring>
 
 namespace uml::platform {
 namespace {
@@ -211,27 +208,23 @@ std::unique_ptr<Nv12Transformer> makePortableNv12Transformer() { return std::mak
 void reverseLumaRow(const std::uint8_t* row, std::uint8_t* out, std::size_t samples) noexcept
 {
     std::size_t index = 0;
-#if defined(__ARM_NEON)
     for (; index + 16 <= samples; index += 16) {
         uint8x16_t block = vld1q_u8(row + samples - 16 - index);
         block = vrev64q_u8(block);
         vst1q_u8(out + index, vextq_u8(block, block, 8));
     }
-#endif
     for (; index < samples; ++index) out[index] = row[samples - 1 - index];
 }
 
 void reverseChromaRow(const std::uint8_t* row, std::uint8_t* out, std::size_t pairs) noexcept
 {
     std::size_t index = 0;
-#if defined(__ARM_NEON)
     // A pair is one 16-bit lane: the lanes are reversed, each pair keeps its bytes' order.
     for (; index + 8 <= pairs; index += 8) {
         uint16x8_t block = vreinterpretq_u16_u8(vld1q_u8(row + (pairs - 8 - index) * 2));
         block = vrev64q_u16(block);
         vst1q_u8(out + index * 2, vreinterpretq_u8_u16(vextq_u16(block, block, 4)));
     }
-#endif
     for (; index < pairs; ++index) {
         out[index * 2] = row[(pairs - 1 - index) * 2];
         out[index * 2 + 1] = row[(pairs - 1 - index) * 2 + 1];
@@ -246,6 +239,29 @@ void turnPlaneHalf(const std::uint8_t* source, std::size_t sourceStride, std::ui
         std::uint8_t* to = target + std::size_t(row) * targetStride;
         if (pairs) reverseChromaRow(from, to, width);
         else reverseLumaRow(from, to, width);
+    }
+}
+
+void convertNv12Bt709ToBt601(const Nv12Target& picture) noexcept
+{
+    // Y' = Y + 0.101579 Cb + 0.196076 Cr, Cb' = 0.989854 Cb - 0.110653 Cr, Cr' = -0.072453 Cb + 0.983398 Cr, with Cb and Cr
+    // about their centre, in 16-bit fixed point. A luma sample takes the chroma pair of its block before it is turned.
+    constexpr int half = 1 << 15;
+    const auto clamped = [](int value) { return std::uint8_t(std::clamp(value, 0, 255)); };
+    for (std::uint32_t row = 0; row + 1 < picture.height; row += 2) {
+        std::uint8_t* const chroma = picture.chroma + std::size_t(row / 2) * picture.chromaStride;
+        std::uint8_t* const upper = picture.luma + std::size_t(row) * picture.lumaStride;
+        std::uint8_t* const lower = upper + picture.lumaStride;
+        for (std::uint32_t column = 0; column + 1 < picture.width; column += 2) {
+            const int cb = chroma[column] - 128, cr = chroma[column + 1] - 128;
+            const int luma = (6657 * cb + 12850 * cr + half) >> 16;
+            upper[column] = clamped(upper[column] + luma);
+            upper[column + 1] = clamped(upper[column + 1] + luma);
+            lower[column] = clamped(lower[column] + luma);
+            lower[column + 1] = clamped(lower[column + 1] + luma);
+            chroma[column] = clamped(128 + ((64871 * cb - 7252 * cr + half) >> 16));
+            chroma[column + 1] = clamped(128 + ((-4748 * cb + 64448 * cr + half) >> 16));
+        }
     }
 }
 

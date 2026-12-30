@@ -2,8 +2,6 @@
 
 #include "vnc_display.hpp"
 
-#include "display_activity_log.hpp"
-
 #if UML_GPU_VNC_STARTUP_TESTING
 #include "vnc_display_testing.hpp"
 #endif
@@ -231,6 +229,11 @@ VncDisplay::VncDisplay(
     screenGuard.release();
 }
 
+bool VncDisplay::settleFrames(std::chrono::milliseconds timeout) noexcept
+{
+    return !metalReadback_ || metalReadback_->settle(timeout);
+}
+
 VncDisplay::~VncDisplay()
 {
     if (metalReadback_)
@@ -335,14 +338,6 @@ void VncDisplay::applyGuestMode(
         stagingImage_.reset();
         metalReadback_->releaseStaging();
     }
-    displayActivityLog().record(
-        "vnc mode=%ux%u placement=%ux%u+%u+%u",
-        width,
-        height,
-        next.width,
-        next.height,
-        next.x,
-        next.y);
 }
 
 void VncDisplay::resetGuestSession() noexcept
@@ -396,12 +391,14 @@ void VncDisplay::update(
     std::uint32_t destinationX,
     std::uint32_t destinationY,
     std::uint32_t width,
-    std::uint32_t height)
+    std::uint32_t height,
+    const FrameDescription& description)
 {
     const auto updateEpoch = connectionEpoch();
     const auto mode = geometry_.activeGuestSize();
     const auto target = readbackTarget();
     const auto& placed = target.placement;
+    const auto colour = frameColour(description);
     /* The CPU path now owns the image, so a remembered native scanout would
      * only overwrite it with an older one. */
     metalReadback_->forget();
@@ -414,9 +411,13 @@ void VncDisplay::update(
          * scales a native scanout. */
         if (!stagingImage_ || stagingImage_->width() != mode.width ||
             stagingImage_->height() != mode.height) {
+            /* It keeps the ten bits of a frame that has them, as the glass's
+             * framebuffer does: the staged texture is then sampled and
+             * rounded once, the way a native texture is, and a Display P3
+             * frame is mapped from its 10-bit codes. */
             stagingImage_.reset();
-            stagingImage_ =
-                std::make_unique<ScanoutFramebuffer>(mode.width, mode.height);
+            stagingImage_ = std::make_unique<ScanoutFramebuffer>(
+                mode.width, mode.height, FramebufferStorage::lazy, true);
         }
         const auto staged = stagingImage_->update(
             source,
@@ -432,7 +433,7 @@ void VncDisplay::update(
             height);
         if (staged.width == 0 || staged.height == 0)
             return;
-        const auto scanout = metalReadback_->stage(
+        auto scanout = metalReadback_->stage(
             stagingImage_->pixels(),
             stagingImage_->rowBytes(),
             mode,
@@ -441,15 +442,15 @@ void VncDisplay::update(
                 .y = staged.y,
                 .width = staged.width,
                 .height = staged.height,
-            });
+            },
+            stagingImage_->depth() == FrameDepth::ten);
         if (!scanout) {
-            displayActivityLog().record(
-                "present display=vnc staging=failed mode=%ux%u",
-                mode.width,
-                mode.height);
             reportStagingFailure();
             return;
         }
+        /* The staged image is the frame this call carries, so the description
+         * is its own. */
+        scanout->description = description;
         presentStaged(*scanout, target);
         return;
     }
@@ -470,9 +471,19 @@ void VncDisplay::update(
             placed.x + destinationX,
             placed.y + destinationY,
             width,
-            height);
+            height,
+            colour == FrameColour::displayP3);
         if (rectangle.width == 0 || rectangle.height == 0)
             return;
+        /* The image has this frame's class from here, and an update that
+         * wrote nothing (above) leaves the class as it was. A readback of
+         * the other class that was in flight is older than this copy and is
+         * dropped by the epoch, so it cannot write the class back. The
+         * scaled path above notes the class of its frame when the GPU
+         * publishes it (publishMetalFrame). */
+        noteImageColour(colour);
+        if (colour == FrameColour::displayP3)
+            convertedFrames_.fetch_add(1, std::memory_order_relaxed);
         complete = rectangle.x == placed.x && rectangle.y == placed.y &&
             rectangle.width == placed.width &&
             rectangle.height == placed.height;
@@ -513,11 +524,8 @@ PresentOutcome VncDisplay::presentMetal(
      * the scanout for the next client to read back when it connects. */
     if (stateClientCount(state) == 0) {
         idleFramesDropped_ = true;
-        const bool remembered = metalReadback_->remember(scanout, target);
+        metalReadback_->remember(scanout, target);
         scanoutLock.unlock();
-        displayActivityLog().record(
-            "present display=vnc drop=no-client remembered=%d",
-            remembered ? 1 : 0);
         return PresentOutcome::dropped;
     }
     /* A Venus scanout is a Metal texture with no guest-visible virgl
@@ -528,10 +536,7 @@ PresentOutcome VncDisplay::presentMetal(
     const auto outcome = metalReadback_->present(
         scanout, target, stateConnectionEpoch(state));
     scanoutLock.unlock();
-    if (outcome != PresentOutcome::unsupported)
-        return outcome;
-    displayActivityLog().record("present display=vnc readback=rejected");
-    return PresentOutcome::unsupported;
+    return outcome;
 }
 
 void VncDisplay::presentStaged(
@@ -544,17 +549,38 @@ void VncDisplay::presentStaged(
      * that connects later reads the staged image then. */
     if (stateClientCount(state) == 0) {
         idleFramesDropped_ = true;
-        (void)metalReadback_->remember(
+        metalReadback_->remember(
             scanout, target, ReadbackSource::staged);
         return;
     }
     const auto outcome = metalReadback_->present(
         scanout, target, stateConnectionEpoch(state), ReadbackSource::staged);
     scanoutLock.unlock();
-    if (outcome == PresentOutcome::unsupported) {
-        displayActivityLog().record("present display=vnc staged=rejected");
+    if (outcome == PresentOutcome::unsupported)
         reportStagingFailure();
+}
+
+void VncDisplay::noteImageColour(FrameColour colour) noexcept
+{
+    if (static_cast<std::uint8_t>(colour) !=
+        cpuColour_.load(std::memory_order_relaxed)) {
+        cpuColour_.store(
+            static_cast<std::uint8_t>(colour), std::memory_order_relaxed);
+        fullFrameEpoch_.store(0, std::memory_order_release);
     }
+}
+
+bool VncDisplay::needsFullCpuFallbackFor(
+    const FrameDescription& next) const noexcept
+{
+    if (needsFullCpuFallback())
+        return true;
+    /* The update that changes the class asks for the whole frame itself, not
+     * the one after it. With no client the next frame is full anyway. */
+    return stateClientCount(clientState_.load(std::memory_order_acquire)) !=
+            0 &&
+        static_cast<std::uint8_t>(frameColour(next)) !=
+        cpuColour_.load(std::memory_order_relaxed);
 }
 
 bool VncDisplay::needsFullCpuFallback() const noexcept
@@ -593,11 +619,7 @@ std::optional<std::uint32_t> VncDisplay::clientConnected() noexcept
          * pixel provides it on the guest's next flush. */
         if (count == 0 && std::exchange(idleFramesDropped_, false)) {
             staleEpoch_ = connected;
-            const bool refreshing = metalReadback_->refresh(connected);
-            displayActivityLog().record(
-                "vnc connect epoch=%u stale=1 refresh=%s",
-                connected,
-                refreshing ? "metal" : "next-flush");
+            metalReadback_->refresh(connected);
         }
         return connected;
     }
@@ -637,10 +659,6 @@ void VncDisplay::releaseHeldClients() noexcept
         const bool current = fresh >= held.epoch;
         if (!current && now < held.deadline)
             return false;
-        if (!current) {
-            displayActivityLog().record(
-                "vnc hold expired epoch=%u", held.epoch);
-        }
         rfbStartOnHoldClient(held.client);
         return true;
     });
@@ -686,8 +704,11 @@ void VncDisplay::recordFullFrame(const std::uint32_t epoch) noexcept
 
 DisplayStatistics VncDisplay::statistics() const noexcept
 {
-    return metalReadback_ ? metalReadback_->statistics()
-                          : DisplayStatistics {};
+    auto statistics = metalReadback_ ? metalReadback_->statistics()
+                                     : DisplayStatistics {};
+    statistics.convertedFrames =
+        convertedFrames_.load(std::memory_order_relaxed);
+    return statistics;
 }
 
 void VncDisplay::recordCpuFallbackFrame() noexcept
@@ -703,15 +724,6 @@ bool VncDisplay::publishMetalFrame(
         std::lock_guard geometryLock(geometryMutex_);
         const auto epoch = frameEpoch_.load(std::memory_order_relaxed);
         if (frame.target.epoch != epoch) {
-            displayActivityLog().record(
-                "vnc discard frame epoch=%llu current=%llu "
-                "placement=%ux%u+%u+%u",
-                static_cast<unsigned long long>(frame.target.epoch),
-                static_cast<unsigned long long>(epoch),
-                frame.target.placement.width,
-                frame.target.placement.height,
-                frame.target.placement.x,
-                frame.target.placement.y);
             return false;
         }
         const auto rectangle = framebuffer_.update(
@@ -725,9 +737,16 @@ bool VncDisplay::publishMetalFrame(
             frame.destinationX,
             frame.destinationY,
             frame.width,
-            frame.height);
+            frame.height,
+            frame.colour == FrameColour::displayP3);
         if (rectangle.width == 0 || rectangle.height == 0)
             return false;
+        /* The image now has the class of this frame, which the CPU path's
+         * partial updates after it are compared with; a complete frame
+         * records itself below, after this. */
+        noteImageColour(frame.colour);
+        if (frame.colour == FrameColour::displayP3)
+            convertedFrames_.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard lock(framebuffer_);
             rfbMarkRectAsModified(

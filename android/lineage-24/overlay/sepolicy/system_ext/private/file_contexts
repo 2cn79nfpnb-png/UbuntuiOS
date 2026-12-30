@@ -8,6 +8,9 @@
 # Applies the host's time zone once the system is up.
 /(system_ext|system/system_ext)/bin/kernarium_time_zone\.sh  u:object_r:kernarium_time_zone_exec:s0
 
+# Starts a new guest in the host's language, before the framework starts.
+/(system_ext|system/system_ext)/bin/kernarium_language\.sh  u:object_r:kernarium_language_exec:s0
+
 # Moves a guest that started with an older release to the on-screen keyboard default, once.
 /(system_ext|system/system_ext)/bin/kernarium_keyboard_default\.sh  u:object_r:kernarium_keyboard_default_exec:s0
 
@@ -16,3 +19,9 @@
 /(system_ext|system/system_ext)/bin/kernarium_sms_listener  u:object_r:kernarium_sms_listener_exec:s0
 /(system_ext|system/system_ext)/bin/kernarium_sms_wake\.sh  u:object_r:kernarium_sms_wake_exec:s0
 /dev/socket/kernarium_sms  u:object_r:kernarium_sms_socket:s0
+
+/(system_ext|system/system_ext)/bin/kernarium_stream_relay  u:object_r:kernarium_stream_relay_exec:s0
+/dev/socket/kernarium_clipboard  u:object_r:kernarium_clipboard_socket:s0
+
+/(system_ext|system/system_ext)/bin/kernarium_speech_relay  u:object_r:kernarium_speech_relay_exec:s0
+/dev/socket/kernarium_speech  u:object_r:kernarium_speech_socket:s0

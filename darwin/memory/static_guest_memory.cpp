@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "static_guest_memory.hpp"
 
+#include "memory/guest_copy.hpp"
 #include "memory/mmu/code_holders.hpp"
 #include "memory/mmu/execution_gate.hpp"
 #include "static_guest_memory_testing.hpp"
@@ -10,7 +11,6 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 #include <vector>
 
 namespace uml::memory {
@@ -107,7 +107,7 @@ bool StaticGuestMemory::write(
 	}
 	completed = 0;
 	for (std::size_t index = 0; index < count; ++index) {
-		std::memcpy(
+		store_to_guest(
 			destinations[index], source.data() + completed, lengths[index]);
 		completed += lengths[index];
 	}
@@ -121,6 +121,66 @@ std::byte *StaticGuestMemory::atomic_pointer(
 		return nullptr;
 	return translate(address, access);
 }
+
+#if DARWIN_UML_X86_64_GUEST
+bool StaticGuestMemory::write_image(std::span<const GuestWriteFragment> fragments)
+{
+	struct Page {
+		std::uint64_t address{};
+		std::byte *bytes{};
+	};
+	std::array<Page, 2> pages{};
+	std::size_t count{};
+	const auto resolve = [&](std::uint64_t address) -> std::byte * {
+		const auto offset = address & (page_size - 1);
+		const auto base = address - offset;
+		for (std::size_t i = 0; i < count; ++i)
+			if (pages[i].address == base)
+				return pages[i].bytes + offset;
+		if (count == pages.size()) {
+			record_fault(address, MemoryAccess::write);
+			return nullptr;
+		}
+		/* Report where the image first reaches this page, even if its
+		 * first field starts later than the page boundary. */
+		const auto first = count == 0 ? address : base;
+		auto *pointer = translate(first, MemoryAccess::write);
+		if (pointer == nullptr)
+			return nullptr;
+		auto *bytes = pointer - (first - base);
+		pages[count++] = {base, bytes};
+		return bytes + offset;
+	};
+	const auto visit = [&](auto apply) {
+		for (const auto &field : fragments) {
+			for (std::size_t done = 0; done < field.bytes.size();) {
+				const auto address = field.address + done;
+				const auto size = std::min<std::size_t>(
+					field.bytes.size() - done,
+					page_size - (address & (page_size - 1)));
+				auto *target = resolve(address);
+				if (target == nullptr)
+					return false;
+				apply(target, field.bytes.subspan(done, size), field.merge_bits);
+				done += size;
+			}
+		}
+		return true;
+	};
+	// Resolve every destination before copying. The mapping stays alive
+	// for the execution context, as for the two-page write() above.
+	if (!visit([](std::byte *, std::span<const std::byte>, bool) {}))
+		return false;
+	return visit([](std::byte *target, std::span<const std::byte> bytes, bool merge) {
+		if (merge) {
+			for (std::size_t i = 0; i < bytes.size(); ++i)
+				target[i] |= bytes[i];
+		} else {
+			store_to_guest(target, bytes.data(), bytes.size());
+		}
+	});
+}
+#endif
 
 bool StaticGuestMemory::is_executable(std::uint64_t address) noexcept
 {
@@ -429,7 +489,8 @@ std::byte *StaticGuestMemory::translate_execute(std::uint64_t address)
 	if (entry.page == page && entry.generation == generation_ &&
 	    entry.changes == changes_ && base != nullptr &&
 	    holds_holder(entry.code_page)) {
-		register_holder(untag_holder(entry.code_page));
+		register_holder(
+			untag_holder(entry.code_page), page / page_size);
 		return base + (address & (page_size - 1));
 	}
 
@@ -453,30 +514,40 @@ std::byte *StaticGuestMemory::translate_execute(std::uint64_t address)
 	/* A null word is cached too: the backing publishes to every generation,
 	 * so there is nothing to register until the mapping changes. */
 	entry.code_page = tag_holder(static_cast<code_holders::Word *>(holder));
-	register_holder(static_cast<code_holders::Word *>(holder));
+	register_holder(
+		static_cast<code_holders::Word *>(holder), page / page_size);
 	return base + (address & (page_size - 1));
 }
 
-void StaticGuestMemory::register_holder(code_holders::Word *word) noexcept
+void StaticGuestMemory::register_holder(
+	code_holders::Word *word, std::uint64_t page) noexcept
 {
 	if (word == nullptr)
 		return;
 	const auto slot = code_holders::slot_of(generation_);
-	const auto held = word->load(std::memory_order_relaxed);
-	if (code_holders::holds(held, slot))
+	/* Another vCPU of this generation may have made the registration found
+	 * here: the bytes are read after the word, or a publisher that read the
+	 * word before that registration would have told of neither. */
+	const auto held = word->load(std::memory_order_acquire);
+	if (code_holders::on_record(held, slot, page))
 		return;
-	register_holder_slow(*word, slot, held);
+	register_holder_slow(*word, slot, held, page);
 }
 
-/* The word does not name this generation: add it, after a publication took
- * the word or before any translator came. The add is a sequentially
- * consistent exchange followed by a fence, both before the caller reads the
- * bytes: a publisher that stores the bytes and then misses this registration
- * is one whose store this fence orders before the read. The fence is paid
- * once per frame per publication, not per fetch. */
+/* The word does not record this fetch: add it, after a publication took the
+ * word, before any translator came, or because this generation fetched
+ * another page. A generation alone keeps the page it fetched; a second page or
+ * a second generation drops it. The add is a sequentially consistent exchange
+ * followed by a fence, both before the caller reads the bytes: a publisher
+ * that stores the bytes and then misses this registration is one whose store
+ * this fence orders before the read. The fence is paid once per frame per
+ * publication or new page, not per fetch. */
 void StaticGuestMemory::register_holder_slow(code_holders::Word &word,
-	std::uint32_t slot, std::uint64_t held) noexcept
+	std::uint32_t slot, std::uint64_t held, std::uint64_t page) noexcept
 {
+	static_assert(DARWIN_UML_GUEST_ADDRESS_LIMIT / page_size <=
+		code_holders::page_mask + 1U,
+		"a guest page number does not fit a holder word");
 	using code_holders::all;
 	using code_holders::high;
 	using code_holders::join;
@@ -487,27 +558,37 @@ void StaticGuestMemory::register_holder_slow(code_holders::Word &word,
 		return darwin_uml_static_vm_generation_live(generation) == 0;
 	};
 	for (;;) {
-		if (code_holders::holds(held, slot))
+		if (code_holders::on_record(held, slot, page))
 			return;
 		std::uint64_t desired = all;
 		if (slot != code_holders::slot_all) {
-			if (low(held) == 0) {
-				desired = join(slot, high(held));
+			const auto alone = code_holders::single(slot, page);
+			if (held == code_holders::none) {
+				desired = alone;
+			} else if (code_holders::is_one(held) && low(held) == slot) {
+				/* A second page of this generation's. */
+				desired = join(slot, 0);
+			} else if (low(held) == 0) {
+				desired = retired(high(held)) ?
+					alone : join(slot, high(held));
 			} else if (high(held) == 0) {
-				desired = join(low(held), slot);
+				desired = retired(low(held)) ?
+					alone : join(low(held), slot);
 			} else {
 				/* Both slots are taken: the way to `all` goes through the
 				 * slots whose generations are gone. */
 				const auto first = retired(low(held)) ? 0 : low(held);
 				const auto second = retired(high(held)) ? 0 : high(held);
-				if (first == 0)
+				if (first == 0 && second == 0)
+					desired = alone;
+				else if (first == 0)
 					desired = join(slot, second);
 				else if (second == 0)
 					desired = join(first, slot);
 			}
 		}
 		if (word.compare_exchange_weak(held, desired,
-			    std::memory_order_seq_cst, std::memory_order_relaxed)) {
+			    std::memory_order_seq_cst, std::memory_order_acquire)) {
 			using code_holders::detail::CounterStore;
 			code_holders::count(&CounterStore::registrations);
 			if (desired == all)
@@ -534,9 +615,9 @@ bool StaticGuestMemory::copy_from_guest(
 			translate(current, access);
 		if (source == nullptr)
 			return false;
-		std::memcpy(destination.data() + completed, source, length);
+		load_from_guest(destination.data() + completed, source, length);
 #if UML_STATIC_GUEST_MEMORY_TESTING
-		if (registering)
+		if (access == ::uml::memory::MemoryAccess::execute)
 			if (const auto observer =
 				    fetch_observer().load(std::memory_order_acquire))
 				observer(current);

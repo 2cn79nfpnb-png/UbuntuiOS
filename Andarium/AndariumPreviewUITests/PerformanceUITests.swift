@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import XCTest
 
-/// Home's Performance section in the Simulator preview: "120 Hz" above JIT's
-/// status and its note under one heading, and no AOT control, whichever state
-/// JIT is in. The translated libraries are always on.
+/// Home's Performance section in the Simulator preview: JIT's status and its
+/// note under one heading, no "120 Hz" switch (it is in the Display sheet,
+/// `DisplayUITests`), no heading at all in a build with no JIT, and no AOT
+/// control, whichever state JIT is in. The translated libraries are always on.
 final class PerformanceUITests: XCTestCase {
     private static let title = "AOT"
-    private static let jitNote = "JIT is experimental: faster at heavy work, but apps may start more slowly. 32-bit apps run much slower with JIT."
+    private static let jitNote = "JIT is experimental: faster at heavy work, but apps may start more slowly."
 
     override func setUp() {
         continueAfterFailure = false
@@ -85,27 +86,74 @@ final class PerformanceUITests: XCTestCase {
     }
 
     @MainActor
-    func testHundredAndTwentyHertzIsAboveJitInOneSectionWithNoAotGroup() {
-        // A 12.9- or 13-inch iPad at its native size, its default, is not offered 120 Hz
-        // (`AppModel.highRefreshOffered`); at 1.5 every Simulator's display is.
+    func testTheSectionHoldsJitsStatusAndItsNoteUnderOneHeadingAndNoAotGroup() {
+        // At 1.5 every Simulator's display is offered 120 Hz in the Display sheet; Home's
+        // section has no row of it either way.
         let app = launch("home-performance", ["-displayScale", "1.5"])
-        let refresh = app.switches["home-high-refresh-switch"].firstMatch
         let jit = app.descendants(matching: .any)["home-jit-status"].firstMatch
         reveal(jit, in: app)
         let jitNote = text(Self.jitNote, in: app)
-        XCTAssertTrue(refresh.exists, "the 120 Hz row is missing")
         XCTAssertTrue(jitNote.exists, "the note under JIT is missing")
-        XCTAssertLessThan(refresh.frame.maxY, jit.frame.minY, "the JIT status is not below 120 Hz")
         XCTAssertLessThan(jit.frame.maxY, jitNote.frame.minY, "the note is not under the JIT status")
-        // Each setting is its own group, with its note beneath the panel.
-        let refreshNote = text("Smoother motion, more battery use.", in: app)
-        XCTAssertTrue(refreshNote.exists, "the 120 Hz note is missing")
-        XCTAssertTrue(
-            refresh.frame.maxY < refreshNote.frame.minY && refreshNote.frame.maxY < jit.frame.minY,
-            "the 120 Hz note is not between its switch and the JIT status")
-        // One section: a single Performance heading above the two groups.
+        XCTAssertFalse(app.switches["home-high-refresh-switch"].exists, "Home still has the 120 Hz switch")
+        XCTAssertFalse(
+            app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Smoother motion")).firstMatch.exists,
+            "Home still has the 120 Hz note")
+        XCTAssertFalse(
+            app.switches.matching(NSPredicate(format: "label CONTAINS %@", "120 Hz")).firstMatch.exists,
+            "Home still has a 120 Hz switch")
+        // One section: a single Performance heading.
         XCTAssertEqual(app.staticTexts.matching(identifier: "Performance").count, 1)
         assertNoAotControl(in: app, "home-performance")
+    }
+
+    /// A build with no JIT has no row in the section, so no heading either, on a screen that shows 120 Hz.
+    @MainActor
+    func testABuildWithNoJitHasNoPerformanceSection() {
+        let app = launch("home-no-performance", ["-displayScale", "1.5"])
+        XCTAssertTrue(app.buttons["home-display-change"].waitForExistence(timeout: 20), "Home did not open")
+        XCTAssertFalse(app.staticTexts["Performance"].exists, "an empty Performance heading is on Home")
+        XCTAssertFalse(app.descendants(matching: .any)["home-jit-status"].exists, "the JIT status is on Home")
+        XCTAssertFalse(app.switches["home-high-refresh-switch"].exists, "Home has the 120 Hz switch")
+        assertNoAotControl(in: app, "home-no-performance")
+    }
+
+    /// The three steps that send the person to StikDebug read as the host of a hosted run is named
+    /// (`-jitHost LiveContainer`), as its name cannot be read (`-jitHost unnamed`), and as an ordinary install
+    /// has them (no host): the card's words, in the row VoiceOver reads, and the "Turn on JIT" button
+    /// under the first, which is offered where the status is off and StikDebug can be called.
+    @MainActor
+    func testTheThreeStepsAreWordedForTheHostOfAHostedRun() {
+        let off = "Tap Turn on JIT, then confirm in StikDebug."
+        let changed = "The CPU or memory changed."
+        let reopen = "Close and reopen LiveContainer, open Andarium inside it, then tap Turn on JIT."
+        let reopenUnnamed = "Close and reopen the app that runs Andarium, open Andarium inside it, then tap Turn on JIT."
+        // (screen, host argument, the step the status says, whether "Turn on JIT" is under it)
+        let cases: [(String, [String], String, Bool)] = [
+            ("home-jit-turn-on", ["-jitHost", "LiveContainer"], off, true),
+            ("home-jit-reopen", ["-jitHost", "LiveContainer"], "\(changed) \(reopen)", false),
+            ("home-jit-failed", ["-jitHost", "LiveContainer"], reopen, false),
+            ("home-jit-turn-on", ["-jitHost", "unnamed"], off, true),
+            ("home-jit-reopen", ["-jitHost", "unnamed"], "\(changed) \(reopenUnnamed)", false),
+            ("home-jit-failed", ["-jitHost", "unnamed"], reopenUnnamed, false),
+            // Where Home offers no "Turn on JIT" (the screen plays a device with no call to StikDebug), the
+            // hosted run reads the ordinary hint: no sentence names a button that is not there.
+            ("home-jit-off", ["-jitHost", "LiveContainer"], "To use JIT, open Andarium from StikDebug.", false),
+            ("home-jit-off", ["-jitHost", "unnamed"], "To use JIT, open Andarium from StikDebug.", false),
+            // An ordinary install: today's words, byte for byte.
+            ("home-jit-turn-on", [], "To use JIT, open Andarium from StikDebug.", true),
+            ("home-jit-reopen", [], "\(changed) Close Andarium, then open it from StikDebug.", false),
+            ("home-jit-failed", [], "Close Andarium, then open it from StikDebug with the universal script.", false),
+        ]
+        for (screen, host, step, control) in cases {
+            let name = "\(screen) \(host.joined(separator: " "))"
+            let app = launch(screen, host)
+            let status = app.descendants(matching: .any)["home-jit-status"].firstMatch
+            reveal(status, in: app)
+            XCTAssertEqual(status.label, "JIT is off, \(step)", name)
+            XCTAssertEqual(app.buttons["home-jit-turn-on"].exists, control, name)
+            app.terminate()
+        }
     }
 
     /// The note under JIT is there in each of the states the status has, and
@@ -130,7 +178,7 @@ final class PerformanceUITests: XCTestCase {
 
     @MainActor
     func testHomeHasNoAotControl() {
-        for screen in ["home", "home-performance-on"] {
+        for screen in ["home", "home-no-performance"] {
             let app = launch(screen)
             XCTAssertTrue(app.staticTexts["Virtual machine"].waitForExistence(timeout: 20), "\(screen): Home did not open")
             assertNoAotControl(in: app, screen)

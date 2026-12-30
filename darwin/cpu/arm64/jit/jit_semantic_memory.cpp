@@ -12,6 +12,7 @@
 #include "cpu/arm64/detail/single_copy_alignment.hpp"
 #include "cpu/arm64/fp_environment.hpp"
 #include "cpu/arm64/memory_transfer.hpp"
+#include "memory/guest_copy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -86,7 +87,7 @@ extern "C" void *uml_arm64_jit_tlb_translate(Tlb *tlb, std::uint64_t address,
     const auto count = std::min(
         bytes.size(),
         static_cast<std::size_t>(page_size - (address & (page_size - 1U))));
-    std::memcpy(bytes.data(), source, count);
+    ::uml::memory::load_from_guest(bytes.data(), source, count);
     address += count;
     bytes = bytes.subspan(count);
   }
@@ -126,7 +127,8 @@ extern "C" void *uml_arm64_jit_tlb_translate(Tlb *tlb, std::uint64_t address,
   completed = 0;
   std::array<JitStoreRange, 2> stored{};
   for (std::size_t page = 0; page < pages; ++page) {
-    std::memcpy(destinations[page], bytes.data() + completed, lengths[page]);
+    ::uml::memory::store_to_guest(destinations[page], bytes.data() + completed,
+                                  lengths[page]);
     completed += lengths[page];
     stored[page] = {reinterpret_cast<std::uintptr_t>(destinations[page]),
                     lengths[page]};
@@ -359,11 +361,12 @@ uml_arm64_jit_execute_memory(CpuState *cpu, Tlb *tlb,
 }
 
 /*
- * A MOPS chunk is stored as an ordinary semantic store is: serialized with
- * the exclusive operations by exclusive_memory_mutex. It invalidates the
- * reservation granules it writes only while a software reservation exists,
- * as a native store block is tracked only then. A reservation established
- * later takes its snapshot under the same mutex, after this store.
+ * The terminal helper stores a MOPS chunk as an ordinary semantic store is:
+ * serialized with the exclusive operations by exclusive_memory_mutex. It
+ * invalidates the reservation granules it writes only while a software
+ * reservation exists, as a native store block is tracked only then. A
+ * reservation established later takes its snapshot under the same mutex,
+ * after this store.
  */
 struct JitMopsStore final {
   CpuState &writer;
@@ -443,6 +446,13 @@ uml_arm64_jit_execute_mops(CpuState *cpu, Tlb *tlb, std::uint32_t instruction,
   }
   return execute_mops<arm64::detail::MopsFamily::set>(*cpu, *tlb, mops,
                                                       stages);
+}
+
+template <arm64::detail::MopsFamily family>
+[[nodiscard]] arm64::detail::MopsOutcome run_mops_operands(
+    CpuState &cpu, Tlb &tlb, arm64::detail::MopsRegisters registers) noexcept {
+  arm64::detail::mops_prologue<family>(registers);
+  return arm64::detail::mops_epilogue<family>(cpu, tlb, registers);
 }
 
 extern "C" std::uint64_t
@@ -566,18 +576,18 @@ uml_arm64_jit_execute_ordered(CpuState *cpu, Tlb *tlb,
     return execute_semantic_instruction(
         *cpu, *tlb, instruction,
         jit::semantic::ordered_store_handler(instruction));
+  const unsigned base = (instruction >> 5) & 31U;
+  const auto tagged_address = cpu->read_register(base, true);
+  if (base == 31U && (tagged_address & 15U) != 0)
+    return uml_arm64_jit_alignment_fault(cpu, tlb, instruction);
+
   materialize_semantic_cpu_state(*cpu);
   const unsigned size_shift = instruction >> 30;
   const std::size_t size = std::size_t{1} << size_shift;
-  const unsigned base = (instruction >> 5) & 31U;
   const unsigned transfer = instruction & 31U;
-  const auto tagged_address = cpu->read_register(base, true);
   const auto address = cpu->untag_data_address(tagged_address);
-  /* An SP base is checked for 16-byte alignment, as the exclusive and store
-   * halves of the family check it. */
-  if ((base == 31U && (address & 15U) != 0) ||
-      arm64::detail::single_copy_alignment_faults(address, size,
-                                                  tlb->unaligned_atomics)) {
+  if (arm64::detail::single_copy_alignment_faults(address, size,
+                                                 tlb->unaligned_atomics)) {
     tlb->fault_alignment = 1;
     tlb->fault_address = address;
     tlb->fault_access = Access::read;
@@ -842,4 +852,19 @@ uml_arm64_jit_execute_sm0_spill(CpuState *cpu, Tlb *tlb,
 }
 
 } // namespace
+arm64::detail::MopsOutcome execute_resumable_mops(
+    CpuState &cpu, Tlb &tlb, arm64::detail::MopsFamily family,
+    arm64::detail::MopsRegisters registers) noexcept {
+  using arm64::detail::MopsFamily;
+  switch (family) {
+  case MopsFamily::copy_forward:
+    return run_mops_operands<MopsFamily::copy_forward>(cpu, tlb, registers);
+  case MopsFamily::copy_general:
+    return run_mops_operands<MopsFamily::copy_general>(cpu, tlb, registers);
+  case MopsFamily::set:
+    return run_mops_operands<MopsFamily::set>(cpu, tlb, registers);
+  }
+  return arm64::detail::MopsOutcome::illegal;
+}
+
 } // namespace uml::cpu::arm64

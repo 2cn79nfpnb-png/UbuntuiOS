@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include "capture_writer.hpp"
+#include "colour_capability.hpp"
 #include "context_memory_ledger.hpp"
 #include "protocol.hpp"
 #include "reclaim_wait.hpp"
 #include "../input/vnc/vnc_input.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -50,6 +53,47 @@ struct OffscreenDisplayOptions {
         default;
 };
 
+/* What a guest's scanout says its frames hold, from the colour extension's
+ * SET_SCANOUT_DESCRIPTION (kernel/common/gpu/virtio_gpu_uml.h): the DRM
+ * colorimetry its connector committed and the HDR_OUTPUT_METADATA it
+ * committed with it, if any. A guest without the extension, and one that has
+ * not described a frame since its device was reset or its features were
+ * negotiated again, has the default value, which is sRGB SDR; one that
+ * resumed from a suspend keeps the description it had. The device keeps one
+ * per scanout and hands the one in force at a frame's flush, not at the next
+ * description command, to the display with that frame, in the call that
+ * publishes its pixels (update, or MetalScanout::description). The display
+ * keeps no description of its own between frames: whatever a guest before
+ * this one left, this one's first frame carries its own. Each display shows a
+ * frame in the colour space the description names (frame_colour.hpp): a frame
+ * with no description, or one of sRGB SDR, exactly as it always was. */
+struct FrameDescription {
+    /* A DRM_MODE_COLORIMETRY_* value; 0 is Default, which is sRGB. */
+    std::uint32_t colorimetry {};
+    /* The guest committed an HDR_OUTPUT_METADATA blob with the frame. */
+    bool hasMetadata {};
+    /* hdr_metadata_infoframe's EOTF: 0 traditional gamma SDR, 1 traditional
+     * gamma HDR, 2 SMPTE ST 2084 (PQ), 3 hybrid log-gamma. */
+    std::uint8_t eotf {};
+    /* The primaries' x and y, then the white point's, in units of 0.00002. */
+    std::array<std::array<std::uint16_t, 2>, 3> displayPrimaries {};
+    std::array<std::uint16_t, 2> whitePoint {};
+    /* In cd/m2, the minimum in 0.0001 cd/m2. */
+    std::uint16_t maxDisplayMasteringLuminance {};
+    std::uint16_t minDisplayMasteringLuminance {};
+    std::uint16_t maxCll {};
+    std::uint16_t maxFall {};
+
+    [[nodiscard]] bool operator==(const FrameDescription&) const = default;
+
+    /* Metadata with the SDR EOTF describes an SDR frame, as no metadata
+     * does. */
+    [[nodiscard]] constexpr bool hdr() const noexcept
+    {
+        return hasMetadata && eotf != 0;
+    }
+};
+
 struct MetalScanout {
     void* texture {};
     std::uint32_t sourceWidth {};
@@ -64,6 +108,13 @@ struct MetalScanout {
     std::uint32_t damageHeight {};
     /* The texture stores the image bottom row first. */
     bool flipped {};
+    /* What the guest said this frame holds. */
+    FrameDescription description {};
+    /* The glass may show a texture of 10-bit pixels at ten bits. A scanout the
+     * guest declared in an 8-bit format is shown at 8 bits whatever its
+     * texture holds: only a scanout the guest declared with a 10-bit format
+     * has the right to the drawable's. */
+    bool tenBitAllowed {true};
 };
 
 /* A direct presentation either cannot be expressed by this display at all, or
@@ -103,6 +154,26 @@ struct DisplayStatistics {
      * the display refused, and neither of the others counts a 2-D update), so
      * it is what the 120 Hz display link paces by. */
     std::uint64_t offeredFrames {};
+    /* What showing a Display P3 frame cost, which a display that has shown
+     * only sRGB frames reports as zero (frame_colour.hpp): the writes of the
+     * glass layer's colour space (one when the frames turn to P3 and one when
+     * they turn back, never one a frame), the frame mirror's buffers tagged
+     * Display P3 (one for each P3 frame it mirrors), and the frames the
+     * display converted to sRGB itself, as a VNC display must. */
+    std::uint64_t colourLayerWrites {};
+    std::uint64_t colourTapWrites {};
+    std::uint64_t convertedFrames {};
+    /* What showing ten bits cost, which a display that has shown only 8-bit
+     * frames reports as zero: the frames drawn from a 10-bit source, the
+     * writes of the glass layer's pixel format (one when the frames turn to
+     * ten bits and one when they turn back, never one a frame), and the
+     * scanout passes of the glass (one a drawn frame, whichever depth), and
+     * the builds of the pass that draws into a 10-bit drawable (one, made
+     * when the first frame of ten bits arrives, never in an 8-bit run). */
+    std::uint64_t tenBitFrames {};
+    std::uint64_t drawableFormatWrites {};
+    std::uint64_t scanoutPasses {};
+    std::uint64_t tenBitPassBuilds {};
 };
 
 class Display {
@@ -134,6 +205,17 @@ public:
      * the largest clock for a size beyond it), so that a display that paces by
      * the mode follows it across a resize. */
     virtual void noteModeRefreshRate(std::uint32_t) noexcept {}
+    /* What the display tells its guest it can show (colour_capability.hpp).
+     * The sRGB display the guest has always seen unless the run states
+     * otherwise, before the guest starts; read from any thread. */
+    void setColourOptions(const DisplayColourOptions& options) noexcept
+    {
+        colourOptions_.store(packColour(options), std::memory_order_release);
+    }
+    [[nodiscard]] DisplayColourOptions colourOptions() const noexcept
+    {
+        return unpackColour(colourOptions_.load(std::memory_order_acquire));
+    }
     /* Native AppKit/UIKit surfaces publish resize readiness from the UI
      * thread. The transport drains and applies it on its GPU owner thread. */
     [[nodiscard]] virtual int resizeEventDescriptor() const noexcept
@@ -155,6 +237,17 @@ public:
     /* A new guest boot seeds presentation from the latest settled host
      * geometry while retaining the configured host-to-guest policy. */
     virtual void resetGuestSession() noexcept {}
+    /* Waits, for at most `timeout`, until the display has no frame on the
+     * host GPU; whether it has none. It stops nothing. The process's end that
+     * unwinds no destructor calls it so that the host's kernel has no
+     * presentation command buffer left to finish; a display that presents
+     * through no queue of its own has none. */
+    [[nodiscard]] virtual bool settleFrames(
+        std::chrono::milliseconds timeout) noexcept
+    {
+        (void)timeout;
+        return true;
+    }
     /* Serialize a guest config notification against the beginning of an
      * interactive host transition. A successful claim remains held until the
      * transport calls releaseResizeNotification(). */
@@ -220,6 +313,11 @@ public:
         std::lock_guard lock(observerMutex_);
         clientObserver_ = std::move(observer);
     }
+    /* Publishes the pixels of one flush. The description is the one of the
+     * frame they belong to; a display that shows frames differently for it
+     * keeps it with the pixels it holds, so that it never holds the pixels of
+     * one frame with the description of another. A call that does not publish
+     * (a readback that failed never reaches it) changes neither. */
     virtual void update(
         std::span<const std::uint8_t> source,
         std::uint32_t sourceWidth,
@@ -231,7 +329,8 @@ public:
         std::uint32_t destinationX,
         std::uint32_t destinationY,
         std::uint32_t width,
-        std::uint32_t height) = 0;
+        std::uint32_t height,
+        const FrameDescription& description) = 0;
     virtual void fillSelfTestPattern() = 0;
     /* Apple renderer backends expose a scanout as the native MTLTexture they
      * already render into. The opaque pointer keeps AppKit, UIKit, and
@@ -242,11 +341,38 @@ public:
         (void)scanout;
         return PresentOutcome::unsupported;
     }
+    /* Captures the newest frame the display holds as a PNG file
+     * (capture_writer.hpp) and completes `done` exactly once, from a host
+     * utility queue and never inside this call. A display that holds no frame
+     * it can read, such as the VNC display, completes with `noFrame`. The
+     * capture asks `admit` right before it begins GPU work and completes with
+     * `gpuHeld`, having begun none, when it is refused; an empty `admit`
+     * asks nothing. Any thread, and the call itself only queues the work: it
+     * waits for no frame, texture or lock of the display. */
+    virtual void captureFrame(
+        CaptureGeometry geometry, CaptureAdmission admit,
+        CaptureCompletion done) noexcept
+    {
+        (void)admit;
+        completeCaptureLater(
+            CaptureStatus::noFrame, CaptureEncoding {}, geometry,
+            std::move(done));
+    }
     /* A native display can switch from direct GPU presentation to CPU
      * fallback after prior frames never populated its CPU framebuffer. */
     [[nodiscard]] virtual bool needsFullCpuFallback() const noexcept
     {
         return false;
+    }
+    /* The same for the frame that `next` describes, which the caller is about
+     * to read: a display that holds the frames before it in one colour class
+     * needs a frame of another class whole, since the part of the image an
+     * update leaves alone is in the old class. */
+    [[nodiscard]] virtual bool needsFullCpuFallbackFor(
+        const FrameDescription& next) const noexcept
+    {
+        (void)next;
+        return needsFullCpuFallback();
     }
     /* Counters for the guest and host timelines. A display that never presents
      * directly still counts the guest frames it was offered. */
@@ -344,6 +470,40 @@ protected:
     }
 
 private:
+    /* The colour options in one word: bit 0 W, 1 E, 2 offers the 10-bit
+     * formats, 3 passes low headroom, 4-5 the transfer, 6 a run that states
+     * W, 8-15 CV. */
+    static constexpr std::uint32_t packColour(
+        const DisplayColourOptions& options) noexcept
+    {
+        const auto& capability = options.capability;
+        return (capability.wide ? 1U : 0U) | (capability.hdr ? 2U : 0U) |
+            (options.test.offerScanout10Bit ? 4U : 0U) |
+            (options.test.allowLowHeadroom ? 8U : 0U) |
+            (options.wideRun ? 64U : 0U) |
+            (static_cast<std::uint32_t>(capability.transfer) << 4U) |
+            (static_cast<std::uint32_t>(capability.luminanceCode) << 8U);
+    }
+    static constexpr DisplayColourOptions unpackColour(
+        std::uint32_t word) noexcept
+    {
+        return {
+            .capability = {
+                .wide = (word & 1U) != 0,
+                .hdr = (word & 2U) != 0,
+                .luminanceCode = static_cast<std::uint8_t>(word >> 8U),
+                .transfer = static_cast<HdrTransfer>((word >> 4U) & 3U),
+            },
+            .test = {
+                .offerScanout10Bit = (word & 4U) != 0,
+                .allowLowHeadroom = (word & 8U) != 0,
+            },
+            .wideRun = (word & 64U) != 0,
+        };
+    }
+
+    std::atomic<std::uint32_t> colourOptions_ {
+        packColour(DisplayColourOptions {})};
     std::atomic_bool guestScanoutActive_ {};
     /* Width in the high word and height in the low one; zero when none. */
     std::atomic<std::uint64_t> guestScanoutMode_ {};

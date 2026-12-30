@@ -222,6 +222,8 @@ private final class FakeEffects: PauseEffects {
     var holdTakes: TimeInterval = 0
     /// What the write-back was given to wait until, in turn.
     var quiesceDeadlines: [DispatchTime?] = []
+    /// What the host's settle for the termination was given to wait until.
+    var hostSettleDeadlines: [DispatchTime?] = []
 
     func holdGuestGPU() {
         if holdTakes > 0 { Thread.sleep(forTimeInterval: holdTakes) }
@@ -234,6 +236,10 @@ private final class FakeEffects: PauseEffects {
     func quiesceGuest(reason: String, until deadline: DispatchTime?) {
         calls.append("quiesce(\(reason),\(deadline == nil ? "nowait" : "wait"))")
         quiesceDeadlines.append(deadline)
+    }
+    func settleHostForTermination(until deadline: DispatchTime?) {
+        calls.append("settle-host(\(deadline == nil ? "nowait" : "wait"))")
+        hostSettleDeadlines.append(deadline)
     }
     func resumeGuest(finished: @escaping @MainActor () -> Void) {
         calls.append("resume")
@@ -313,6 +319,91 @@ struct PauseControllerTests {
         #expect(!controller.guestIsAwake && awakeWhenTold.isEmpty)
         effects.pendingResume?()
         #expect(awakeWhenTold == [true])
+    }
+
+    /// The Pencil's terms across a return from a quiesce: the application is
+    /// active at the foreground edge, the guest's input only once its resume
+    /// has run, and a stroke or a hover change in between is not the guest's
+    /// (the resumed input ring discards what it was sent).
+    @Test func aStrokeBetweenTheForegroundEdgeAndTheEndOfTheResumeIsNotTheGuests() throws {
+        let (controller, effects, _) = try makeController()
+        var sent: [GuestStylusSample] = []
+        let stylus = GuestStylusState { sent.append($0) }
+        let owner = stylus.attach()
+        let pose = GuestStylusPose(x: 16000, y: 16000, force: 1, maximumForce: 4)
+        var applicationActive = true
+        func admit() {
+            stylus.isActive = GuestStylusAdmission(
+                runIsLive: true, applicationIsActive: applicationActive, guestIsAwake: controller.guestIsAwake,
+                heldElsewhere: false
+            ).isOpen
+        }
+        controller.onGuestAwake = { admit() }
+        controller.guestDidStart()
+        admit()
+        // A stroke is down as the application leaves, and ends there.
+        stylus.touchBegan(owner, touch: 1, pose: pose)
+        #expect(stylus.phase == .contact)
+        applicationActive = false
+        controller.willResignActive()
+        admit()
+        controller.didEnterBackground()
+        admit()
+        #expect(stylus.phase == .out)
+        let held = sent.count
+        // The return: the resume has begun and not finished, and the
+        // application becomes active.
+        controller.willEnterForeground()
+        applicationActive = true
+        controller.didBecomeActive()
+        admit()
+        #expect(!controller.guestIsAwake && !stylus.isActive)
+        stylus.hoverChanged(owner, pose: pose)
+        stylus.touchBegan(owner, touch: 2, pose: pose)
+        stylus.touchEnded(owner, touch: 2, pose: pose)
+        stylus.touchBegan(owner, touch: 3, pose: pose)
+        stylus.touchCancelled(owner, touch: 3)
+        #expect(sent.count == held && stylus.phase == .out, "a stroke before the resume reached the guest: \(sent.dropFirst(held))")
+        // The resume ends: the guest's input is on, and the next stroke is the guest's.
+        effects.pendingResume?()
+        #expect(controller.guestIsAwake && stylus.isActive)
+        stylus.touchBegan(owner, touch: 4, pose: pose)
+        #expect(stylus.phase == .contact && sent.last?.contact == true)
+        stylus.touchEnded(owner, touch: 4, pose: pose)
+        #expect(stylus.phase == .out && sent.last?.inRange == false)
+    }
+
+    /// A late hover change after the resign (UIKit may report one) does not
+    /// reach the guest until the application is active again.
+    @Test func aHoverChangeAfterTheResignIsNotTheGuestsUntilTheApplicationIsActiveAgain() throws {
+        let (controller, _, _) = try makeController()
+        var sent: [GuestStylusSample] = []
+        let stylus = GuestStylusState { sent.append($0) }
+        let owner = stylus.attach()
+        let pose = GuestStylusPose(x: 16000, y: 16000, distance: 0.3)
+        var applicationActive = true
+        func admit() {
+            stylus.isActive = GuestStylusAdmission(
+                runIsLive: true, applicationIsActive: applicationActive, guestIsAwake: controller.guestIsAwake,
+                heldElsewhere: false
+            ).isOpen
+        }
+        controller.guestDidStart()
+        admit()
+        stylus.hoverChanged(owner, pose: pose)
+        #expect(stylus.phase == .hover)
+        applicationActive = false
+        controller.willResignActive()
+        admit()
+        #expect(stylus.phase == .out)
+        let held = sent.count
+        stylus.hoverChanged(owner, pose: pose)
+        #expect(sent.count == held && stylus.phase == .out)
+        applicationActive = true
+        controller.didBecomeActive()
+        admit()
+        stylus.hoverChanged(owner, pose: pose)
+        #expect(stylus.phase == .hover)
     }
 
     @Test func aResumeThatFinishesAfterTheApplicationLeftAgainSaysNothing() throws {
@@ -427,7 +518,9 @@ struct PauseControllerTests {
         controller.didEnterBackground()
         controller.willTerminate()
         #expect(!FileManager.default.fileExists(atPath: marker.url.path))
-        #expect(effects.calls == ["hold", "quiesce(background,wait)"])
+        // The guest was quiesced when the application left; the host's GPU and
+        // video work is settled for the end all the same.
+        #expect(effects.calls == ["hold", "quiesce(background,wait)", "settle-host(wait)"])
 
         let (second, secondEffects, _) = try makeController()
         second.guestDidStart()
@@ -778,15 +871,20 @@ struct PauseControllerTests {
         #expect(controller.beginSpacePause())
     }
 
-    @Test func terminatingWhilePausedForSpaceWritesNothingMore() async throws {
+    @Test func terminatingWhilePausedForSpaceWritesNothingMoreAndSettlesTheHost() async throws {
         let (controller, effects, marker) = try makeController()
         effects.readings = Self.still
         controller.guestDidStart()
         controller.beginSpacePause()
         _ = await controller.settleSpacePause()
         effects.calls.removeAll()
+        effects.hostSettleDeadlines.removeAll()
         controller.willTerminate()
-        #expect(effects.calls.isEmpty)
+        // The guest's RAM is not written to a device short of space, and the
+        // host's GPU and video work is settled within the edge's wait.
+        #expect(effects.calls == ["settle-host(wait)"])
+        #expect(effects.hostSettleDeadlines.count == 1)
+        #expect(effects.hostSettleDeadlines.first.flatMap { $0 } != nil)
         #expect(!FileManager.default.fileExists(atPath: marker.url.path))
     }
 

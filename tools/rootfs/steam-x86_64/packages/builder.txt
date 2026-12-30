@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Added to the base root, without the base's NoExtract, to make the builder
+# root: the VA-API backend, the controller relay and the guest graphics runtime
+# are compiled against exactly the libraries the image ships. The headers of
+# those libraries come in their own packages. The builder never enters the image.
+gcc
+make
+cmake
+ninja
+meson
+git
+pkgconf
+flex
+bison
+glslang
+wayland-protocols
+xorgproto
+python-mako
+python-yaml
+python-packaging
+python-ply
+python-pycparser
+python-lxml
+python-setuptools
+# The i386 half of the guest graphics runtime is compiled with gcc -m32: the
+# 32-bit C library and compiler libraries, and the link libraries the image's
+# lib32 list does not already name (multilib). The builder root then also holds
+# Arch's 32-bit Mesa, which libglvnd depends on; nothing links against it.
+lib32-glibc
+lib32-gcc-libs
+lib32-libxcb
+lib32-libxrandr
+lib32-zlib

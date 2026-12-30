@@ -21,9 +21,10 @@ investigation date.
 | Attempted performance work | [`optimization-history.md`](optimization-history.md) |
 | Performance tools, probes, and profilers | [`../tests/perf/README.md`](../tests/perf/README.md) |
 | Test fixtures: the video decoder frames and the vhost-user test devices | [`../tests/support/video/README.md`](../tests/support/video/README.md) and [`../tests/support/vhost_user/README.md`](../tests/support/vhost_user/README.md) |
-| Android test probes: motion input, location, storage accounting and the WebGL workload | [`../tests/integration/android/motion/README.md`](../tests/integration/android/motion/README.md), [`../tests/integration/android/location/README.md`](../tests/integration/android/location/README.md), [`../tests/integration/android/storage/README.md`](../tests/integration/android/storage/README.md) and [`../tests/integration/android/webgl/README.md`](../tests/integration/android/webgl/README.md) |
+| Android test probes: motion input, location, storage accounting, the WebGL workload and the fingerprint sensor | [`../tests/integration/android/motion/README.md`](../tests/integration/android/motion/README.md), [`../tests/integration/android/location/README.md`](../tests/integration/android/location/README.md), [`../tests/integration/android/storage/README.md`](../tests/integration/android/storage/README.md), [`../tests/integration/android/webgl/README.md`](../tests/integration/android/webgl/README.md) and [`../tests/integration/android/biometric/README.md`](../tests/integration/android/biometric/README.md) |
 | A64 instruction coverage | [`a64-instruction-coverage.md`](a64-instruction-coverage.md) and `tests/unit/arm64/*.tsv` |
 | A64 instruction corpus | [`../tests/unit/arm64/corpus/README.md`](../tests/unit/arm64/corpus/README.md) |
+| Native oracle archives: SVE, SM3, SM4, LOR, RNDR, the SM = 0 words, the corpus replay and an engine comparison on an SVE2 Linux host | [`../tests/unit/arm64/native_oracle/README.md`](../tests/unit/arm64/native_oracle/README.md) |
 | A32 instruction coverage | [`a32-instruction-coverage.md`](a32-instruction-coverage.md) and `tests/unit/arm64/a32_instruction_inventory.tsv` |
 | AArch32 decoder and encoding table | [`../darwin/cpu/arm64/aarch32/README.md`](../darwin/cpu/arm64/aarch32/README.md) |
 | AArch32 instruction corpus and its oracle | [`../tests/unit/arm64/aarch32_corpus/README.md`](../tests/unit/arm64/aarch32_corpus/README.md) |
@@ -33,11 +34,14 @@ investigation date.
 | Android guest storage on the host: layout file, partition tables, data disk, exactly two disks | [`../darwin/device/block/README.md`](../darwin/device/block/README.md) |
 | Kernarium iOS application | [`../Kernarium/README.md`](../Kernarium/README.md) |
 | Andarium iOS application (Android) | [`../Andarium/README.md`](../Andarium/README.md) |
-| Source both iOS applications share: the runtime loader, display and input, shader caches | [`../GuestHost/README.md`](../GuestHost/README.md) |
+| Deckarium iOS application (the game interface on an x86-64 guest); its own repository, checked out at the ignored `Deckarium/` | `Deckarium/docs/README.md` |
+| Source the iOS applications share: the runtime loader, display and input, shader caches | [`../GuestHost/README.md`](../GuestHost/README.md) |
 | arm64 gadget engine internals | [`../darwin/cpu/arm64/gadgets/README.md`](../darwin/cpu/arm64/gadgets/README.md) |
 | arm64 JIT engine internals | [`../darwin/cpu/arm64/jit/README.md`](../darwin/cpu/arm64/jit/README.md) |
 | x86-64 gadget engine contracts | [`../darwin/cpu/x86_64/gadgets/README.md`](../darwin/cpu/x86_64/gadgets/README.md) |
-| macOS-only x86-64 JIT contracts | [`../darwin/cpu/x86_64/jit/README.md`](../darwin/cpu/x86_64/jit/README.md) |
+| x86-64 JIT contracts (macOS and the iOS device x86_64 runtime) | [`../darwin/cpu/x86_64/jit/README.md`](../darwin/cpu/x86_64/jit/README.md) |
+| Ear checks by automation: judge, comparator, calibration clips, step clock, B1 driver | [`../tools/ear-checks/README.md`](../tools/ear-checks/README.md) |
+| Source formatting and lint policy | [`../tools/style/README.md`](../tools/style/README.md) and [style workflow](testing.md#canonical-host-workflows) |
 | External dependencies | [`../dependencies/README.md`](../dependencies/README.md) |
 | Kernel families | [`../kernel/README.md`](../kernel/README.md) |
 | Shared kernel contracts | [`../kernel/common/README.md`](../kernel/common/README.md) |
@@ -53,16 +57,4 @@ generators, together with what each one owns: the guest sources, patch series
 and boot files a producer builds from, and the runner for a corpus a generator
 writes. CMake and CTest may read or run those files in place.
 
-The project is licensed under GPL-2.0-or-later, with Apache-2.0 for the code
-that goes into the Android image and the licence of the patched project for a
-patch to another project. The root [`LICENSE`](../LICENSE) is the GPL-2.0 text
-and [`../LICENSES/`](../LICENSES/README.md) holds the rest.
-
-A document states the current contract of the subject it owns; rationale and
-decisions stay out of tracked files (the documentation policy in
-[`../AGENTS.md`](../AGENTS.md)). Machine-readable manifests, identities, and
-test inventories are the source of truth for exact lists and counts.
-
-The repository intentionally has no handoff, progress, evidence-index, or
-dated investigation documents. Durable results belong in the owner above;
-implementation history belongs in Git.
+Documentation policy is in [`../AGENTS.md`](../AGENTS.md).

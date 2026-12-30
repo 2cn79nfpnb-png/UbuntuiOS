@@ -17,6 +17,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_set>
 #include <unordered_map>
 #include <variant>
@@ -86,6 +87,38 @@ public:
      * subscribe to an event for a change. It is offered while the renderer has
      * a budget. */
     [[nodiscard]] bool offersMemoryReport() const noexcept;
+    /* The private colour extension (kernel/common/gpu): the guest describes
+     * the colour of the frames of its scanout, and gets an EDID with colour
+     * blocks when the display has a wide-colour or HDR capability. The device
+     * always offers it. The 10-bit scanout formats it also carries are offered
+     * only to a run that states wide colour (`DisplayColourOptions::wideRun`),
+     * when the product does (protocol::productOffersScanout10Bit) or a test
+     * launcher says so. */
+    [[nodiscard]] bool offersScanout10Bit() const noexcept;
+    /* The features the guest's driver negotiated, as the transport learns
+     * them with SET_FEATURES, and none when the connection ends. The colour
+     * EDID blocks and the description command go to a driver that negotiated
+     * the colour feature only, and the 10-bit formats to one that negotiated
+     * that feature too. The device's reset keeps them: a guest that resets
+     * its device negotiates again. */
+    void featuresNegotiated(std::uint64_t features) noexcept;
+    /* The guest enabled its control queue again after a suspend. The
+     * description stays in force, as do the requests kept across the suspend
+     * that were made under it; the first description after it is said as
+     * the first of the resume. */
+    void controlQueueResumed() noexcept;
+    /* The description the next flush of the guest's scanout will have, and
+     * how many flushes of the scanout the device has seen: a description is
+     * in force from the flush after the last one it saw. The count runs for
+     * the device's life, across the guest's resets. */
+    [[nodiscard]] const FrameDescription& frameDescription() const noexcept
+    {
+        return description_;
+    }
+    [[nodiscard]] std::uint64_t scanoutFlushCount() const noexcept
+    {
+        return scanoutFlushes_;
+    }
     /* How soon a wake asks the transport to evaluate the subscription. */
     enum class MemoryWake {
         /* Graphics memory changed: once a burst of changes has passed. */
@@ -119,6 +152,16 @@ public:
     // registration after process() has returned.
     void setStopRequest(const std::atomic_bool* stopRequested) noexcept;
     void reset() noexcept;
+#if UML_GPU_DEVICE_TESTING
+    /* The bounds of reset()'s teardown wait, for a test that holds one. */
+    void setTeardownBoundsForTesting(
+        std::chrono::milliseconds limit,
+        std::chrono::milliseconds grace) noexcept
+    {
+        teardownLimit_ = limit;
+        teardownGrace_ = grace;
+    }
+#endif
     [[nodiscard]] std::vector<std::uint8_t> process(
         std::span<const std::uint8_t> request,
         bool cursorQueue);
@@ -249,7 +292,21 @@ public:
     [[nodiscard]] int pollContextFences(
         std::uint32_t contextId) noexcept;
     [[nodiscard]] int pollRenderer() noexcept;
+    /* Work that only a poll completes: a waiting query, which a guest spins
+     * on and wants polled quickly, and a flushed scanout whose texture is
+     * not ready. */
     [[nodiscard]] bool rendererHasPendingWork() noexcept;
+    [[nodiscard]] bool rendererHasWaitingQueries() noexcept;
+    /* A flush of a Virgl scanout whose texture a context's driver thread has
+     * not finished producing does not wait for it: the display keeps the
+     * picture it has, and the flushed one is shown by the first
+     * pollPendingScanout() that finds the texture ready. The flushes that
+     * come meanwhile add to it, and a change of the scanout drops it. */
+    [[nodiscard]] bool hasPendingScanout() const noexcept
+    {
+        return pendingScanout_.has_value();
+    }
+    void pollPendingScanout() noexcept;
     /* Whether the context runs on the Venus render server, whose fences
      * retire per context, and not on the Virgl renderer, whose fences retire
      * together. */
@@ -257,12 +314,58 @@ public:
     {
         return venusContexts_.contains(contextId);
     }
+    /* Whether the guest has made the context, of either kind, and not yet
+     * destroyed it. */
+    [[nodiscard]] bool hasContext(std::uint32_t contextId) const noexcept
+    {
+        return contexts_.contains(contextId);
+    }
+    /* What a request orders itself by while the server keeps requests of
+     * busy contexts waiting (parkVerdict): the resource it names, or 0,
+     * whether it changes or presents the scanout, whether it maps or unmaps
+     * in the host-visible aperture, and whether it releases the resource. One
+     * statement for every command: a command added to GpuCommand has no key
+     * set, and so does not compile, until it states one. Empty for a type that
+     * is no command. */
+    struct OrderingKeys final {
+        std::uint32_t resource {};
+        bool scanout {};
+        /* The host-visible aperture, which a mapping and an unmapping share. */
+        bool aperture {};
+        /* It releases its resource, which ends more than the resource when
+         * the resource is shown or mapped (releaseEffects). */
+        bool releases {};
+        [[nodiscard]] friend bool operator==(
+            const OrderingKeys&, const OrderingKeys&) noexcept = default;
+    };
+    [[nodiscard]] static std::optional<OrderingKeys> orderingKeys(
+        std::span<const std::uint8_t> request) noexcept;
+    /* What the release of this resource would end beyond the resource: the
+     * picture on the scanout when it is the resource shown, and the mapping
+     * of a blob in the host-visible aperture. State the request does not name,
+     * read when the request is met. */
+    struct ReleaseEffects final {
+        bool scanout {};
+        bool aperture {};
+    };
+    [[nodiscard]] ReleaseEffects releaseEffects(
+        std::uint32_t resourceId) const noexcept;
+    /* The contexts that hold the resource, as the ledger has it. */
+    [[nodiscard]] std::vector<std::uint32_t> contextsHolding(
+        std::uint32_t resourceId) const;
     /* Idle guest contexts release what the host GL driver keeps for them
      * (VirglRenderer::trimIdleContexts): how long until the next could be
      * idle, and the call to make when that time has passed. */
     [[nodiscard]] std::optional<std::chrono::steady_clock::duration>
         nextIdleTrimDelay() const noexcept;
     void trimIdleContexts() noexcept;
+    /* Every held fence has been answered without the renderer, so the idle
+     * trim stops waiting for them (VirglRenderer::noteFencesAnswered). */
+    void noteFencesAnswered() noexcept;
+    /* Waits up to `timeout` until nothing the guest's contexts started is
+     * still on its way to the host GPU, or running on it. Whether that
+     * happened. The thread that drives the renderer calls it. */
+    [[nodiscard]] bool quiesceRenderer(std::chrono::milliseconds timeout) noexcept;
     [[nodiscard]] int contextFenceStatus(
         const DeferredFence& fence) noexcept;
     [[nodiscard]] std::optional<SharedMemoryAction>
@@ -333,6 +436,33 @@ private:
         const protocol::GpuControlHeader& request) const;
     [[nodiscard]] std::vector<std::uint8_t> edid(
         const protocol::GpuGetEdid& request) const;
+    /* SET_SCANOUT_DESCRIPTION: refused with the description unchanged unless
+     * the driver negotiated the colour feature and the body is whole. */
+    [[nodiscard]] std::vector<std::uint8_t> scanoutDescription(
+        const protocol::GpuControlHeader& header,
+        std::span<const std::uint8_t> request);
+    /* Puts `next` in force from the next flush of the scanout, and says so
+     * once if it differs (or when `announce`): `cause` is what changed it. */
+    void setDescription(
+        const FrameDescription& next, std::string_view cause,
+        bool announce = false) noexcept;
+    /* Whether a resource or a scanout may have `format`: one of the formats
+     * the device converts, or a 10-bit one the driver negotiated. */
+    [[nodiscard]] bool acceptsFormat(std::uint32_t format) const noexcept;
+    /* Whether `format` is a private 10-bit one the driver did not negotiate:
+     * the one test admission to a held gate and the command itself share. */
+    [[nodiscard]] bool refusesPrivateFormat(std::uint32_t format) const noexcept;
+    /* Whether the format of the resource the scanout shows is still one the
+     * driver has. */
+    [[nodiscard]] bool scanoutFormatAccepted() const noexcept;
+    /* One line of the device's log. */
+    void log(std::string_view line) const noexcept;
+    /* Says why RESOURCE_CREATE_BLOB was refused: `rc` is the renderer's
+     * answer, or zero where the device refused it. `create` is null for a
+     * request too short to hold the command. */
+    void logBlobRefusal(
+        const char* reason, int rc, std::uint32_t contextId,
+        const protocol::GpuResourceCreateBlob* create) noexcept;
     [[nodiscard]] bool readBacking(
         const Resource& resource,
         std::uint64_t offset,
@@ -432,7 +562,36 @@ private:
     [[nodiscard]] protocol::GpuResponse presentReadback(
         std::uint32_t resourceId,
         protocol::GpuFormat format,
-        const protocol::GpuRectangle& damage);
+        const protocol::GpuRectangle& damage,
+        const FrameDescription& description);
+    /* What a flush of a Virgl scanout shows: the resource's Metal texture, or
+     * a readback of it where the display takes none. */
+    struct VirglScanoutSource {
+        std::uint32_t width {};
+        std::uint32_t height {};
+        protocol::GpuFormat format {};
+        /* A Virgl context's blob, whose texture must also match the
+         * scanout's offset and format. */
+        bool blob {};
+    };
+    void holdPendingScanout(
+        std::uint32_t resourceId,
+        const protocol::GpuRectangle& damage,
+        const FrameDescription& description);
+    /* Shows the resource, with the damage of the flush and of the flushes of it
+     * that were held back. A texture that is not ready leaves the
+     * display as it is and records the flush as pending; the answer is then
+     * success, as for any frame that is shown later. A flush that arrives
+     * after the same resource has been held back for pendingScanoutPatience
+     * waits for the texture instead, for the GPU to finish it and for about a
+     * frame at most: a picture that a context keeps drawing into is never
+     * found idle by a poll. A picture still busy after that stays held. */
+    [[nodiscard]] protocol::GpuResponse presentVirglScanout(
+        std::uint32_t resourceId,
+        const VirglScanoutSource& source,
+        const protocol::GpuRectangle& flushed,
+        const FrameDescription& description,
+        bool fromPoll = false);
     [[nodiscard]] std::span<std::uint32_t> blobMappingPages(
         std::uint64_t offset, std::uint64_t size) noexcept;
 
@@ -444,6 +603,15 @@ private:
     GuestReader guestReader_;
     GuestMapper guestMapper_;
     std::uint32_t dotsPerInch_;
+    /* How long the whole of a reset may take, the settling in it included,
+     * before a Venus device's teardown stops waiting for its queues and loses
+     * the device: a guest that keeps the host GPU busy cannot hold a clean
+     * stop past it. The reset then waits a moment more for the render server
+     * to have ended the contexts' workers, which a device that gave up at the
+     * limit needs to finish; one stuck beyond it does not hold the guest's
+     * next session. */
+    std::chrono::milliseconds teardownLimit_ {VirglRenderer::venusTeardownLimit};
+    std::chrono::milliseconds teardownGrace_ {5'000};
 #if !UML_GPU_DEVICE_TESTING
     VirglRenderer renderer_;
 #endif
@@ -475,6 +643,8 @@ private:
     std::unordered_map<std::uint32_t, Resource> resources_;
     std::unordered_map<std::uint32_t, VirglResource> virglResources_;
     std::unordered_map<std::uint32_t, BlobResource> blobResources_;
+    /* The blob creations refused, which bounds the lines that say so. */
+    std::uint32_t blobRefusals_ {};
     std::vector<std::uint32_t> blobMappingOwners_;
     std::unordered_set<std::uint32_t> contexts_;
     std::unordered_set<std::uint32_t> venusContexts_;
@@ -500,6 +670,21 @@ private:
     std::atomic<std::uint64_t> wokenRefusals_ {};
     std::vector<SharedMemoryAction> sharedMemoryActions_;
     std::uint64_t nextSharedMemoryActionId_ {1};
+    /* The colour extension: what the driver negotiated, the description in
+     * force for the scanout, and how many flushes of the scanout have come. */
+    bool colourNegotiated_ {};
+    bool scanout10BitNegotiated_ {};
+    mutable bool colourNotOfferedReported_ {};
+    /* Whether a description the display did not advertise has been refused
+     * and said so since the features were negotiated. */
+    bool descriptionNotAdvertisedReported_ {};
+    /* Whether a description command has come since the connection was made,
+     * reset or resumed. */
+    bool descriptionReceived_ {};
+    FrameDescription description_ {};
+    /* The changes of description since the connection was made or reset. */
+    std::uint32_t descriptionChangesSeen_ {};
+    std::uint64_t scanoutFlushes_ {};
     std::uint32_t scanoutResource_ {};
     protocol::GpuRectangle scanoutRectangle_ {};
     protocol::GpuFormat scanoutFormat_ {};
@@ -511,6 +696,14 @@ private:
     /* The scanout is a Virgl context's blob: each flush looks up the Metal
      * texture that stores it and reads it back only when there is none. */
     bool scanoutVirglBlob_ {};
+    struct PendingScanout {
+        std::uint32_t resourceId {};
+        protocol::GpuRectangle damage {};
+        FrameDescription description {};
+        /* When the resource was first held back without being shown. */
+        std::chrono::steady_clock::time_point firstHeldAt {};
+    };
+    std::optional<PendingScanout> pendingScanout_;
     void* scanoutMapping_ {};
     std::uint64_t scanoutMappingSize_ {};
 };

@@ -6,7 +6,8 @@ import Observation
 import UIKit
 
 /// What a person is told of Android's screen reader in Settings: the line under
-/// the switch.
+/// the switch. The screen reader is TalkBack or another one the person turned
+/// on (`ScreenReaderState.isOn`).
 enum ScreenReaderRow: Equatable {
     /// Not read yet.
     case checking
@@ -16,6 +17,9 @@ enum ScreenReaderRow: Equatable {
     case unavailable
     case off
     case on
+    /// On, and the switch cannot say which service to take out: Android's own
+    /// page does.
+    case onInAndroid
     /// A change is under way.
     case switching(turningOn: Bool)
     /// The last change did not happen.
@@ -30,6 +34,7 @@ enum ScreenReaderRow: Equatable {
         case .couldntCheck: ScreenReaderWords.couldntCheck
         case .unavailable: ScreenReaderWords.notInImage
         case .off, .on: nil
+        case .onInAndroid: ScreenReaderWords.turnOffInAndroid
         case .switching(let on): on ? ScreenReaderWords.turningOn : ScreenReaderWords.turningOff
         case .failed(let on, _): ScreenReaderWords.didntChange(turningOn: on)
         case .waitsForTransfer: ScreenReaderWords.waitsForTransfer
@@ -105,8 +110,18 @@ final class ScreenReaderSession {
     @ObservationIgnored private var answered = false
     /// The card that says the image has none has been shown in this session.
     var toldMissing = false
+    /// The reader on record was turned on in this session and did not bind: the
+    /// next turn-on is TalkBack's, which the record does not stop and does not
+    /// lose, until that reader is seen in use by itself.
+    var recordedMissed = false
     /// How many Settings sheets watch the state.
     var settingsOpen = 0
+    /// Where VoiceOver's focus goes as Settings closes over the key bar (`AppModel.settingsClosing`).
+    var focusReturn = KeyBarFocusReturn()
+    /// Settings closed over the key bar and VoiceOver's focus is being taken back to the bar's Settings key:
+    /// the display's direct-touch element does not take it meanwhile, as it does where nothing was asked
+    /// for. Any landing once the bar has named the key ends it, and so does `KeyBarFocusReturn.bound`.
+    var focusKeptOnKeyBar: Bool { focusReturn.keeps }
     /// The sentence that says what the run is, announced as the run began, is
     /// still being spoken to VoiceOver: neither the card that asks nor the
     /// display's direct-touch element takes VoiceOver's focus until it has
@@ -117,6 +132,25 @@ final class ScreenReaderSession {
     /// composed now and spoken after the sentence, so a value that says
     /// "checking" would be stale by then. The display carries none yet.
     var displayWaitsForRead: Bool { runStartAnnouncing && state == nil }
+    /// VoiceOver has just spoken that the screen reader is on and how to come
+    /// back, and Android's reader is about to speak: the display, where
+    /// VoiceOver lands now, says its name alone.
+    var displayQuiet: Bool { handingOver || (keepsDisplayQuiet && isOn) }
+    private var keepsDisplayQuiet = false
+    @ObservationIgnored private var displayQuietTask: Task<Void, Never>?
+    /// The display is Android's touch area already, and the reader that is to
+    /// take its touches is not on yet (`AppModel.setScreenReader`): what iOS
+    /// says of that area is over before Android's reader speaks. The display
+    /// takes no touch for Android meanwhile.
+    private(set) var handingOver = false
+    /// The card that was up as the hand-over began, which a change that does
+    /// not happen puts back.
+    @ObservationIgnored private var handOverCard: Card?
+    /// Whether the display is a direct-touch area.
+    var displayIsTouchArea: Bool { isOn || handingOver }
+    /// Ends the wait of the change under way, for VoiceOver's words or for the
+    /// hand-over, as VoiceOver is turned off.
+    @ObservationIgnored var endWait: (@MainActor () -> Void)?
     /// Which announcement of the run's start `runStartAnnouncing` is for: the
     /// end of an earlier one does not release a later one.
     @ObservationIgnored var runStartGeneration = 0
@@ -145,6 +179,17 @@ final class ScreenReaderSession {
         watcher = nil
     }
 
+    /// The display says its name alone for `time`, while the screen reader is on.
+    func keepDisplayQuiet(for time: Duration) {
+        displayQuietTask?.cancel()
+        keepsDisplayQuiet = true
+        displayQuietTask = Task { [weak self] in
+            try? await Task.sleep(for: time)
+            guard !Task.isCancelled else { return }
+            self?.keepsDisplayQuiet = false
+        }
+    }
+
     /// How many operations are outstanding.
     var outstandingOperations: Int { operations.count }
 
@@ -165,7 +210,9 @@ final class ScreenReaderSession {
     /// that nothing queued reaches the run that follows.
     func end() {
         ended = true
+        handingOver = false
         stop()
+        displayQuietTask?.cancel()
         let outstanding = operations.values
         operations = [:]
         for task in outstanding { task.cancel() }
@@ -211,13 +258,41 @@ final class ScreenReaderSession {
         changing = on
         failure = nil
         cardFailure = nil
+        handOverCard = nil
         return true
+    }
+
+    /// The display becomes the touch area before the change under way, and the
+    /// card goes.
+    func beginHandOver() {
+        handingOver = true
+        handOverCard = card
+        card = nil
+    }
+
+    /// Gives back the card the hand-over took: nothing was turned on.
+    func restoreHandOverCard() {
+        if let handOverCard { card = handOverCard }
+        handOverCard = nil
+    }
+
+    /// VoiceOver was turned off: no card, neither the one that shows nor the
+    /// one a hand-over took.
+    func dropCard() {
+        card = nil
+        handOverCard = nil
+    }
+
+    /// The display takes touches again while the change goes on.
+    func endHandOver() {
+        handingOver = false
     }
 
     /// The change ended with the state Android reported.
     func finishChange(_ after: ScreenReaderState) {
         generation += 1
         changing = nil
+        handingOver = false
         state = after
         readFailed = false
         answered = true
@@ -240,26 +315,34 @@ final class ScreenReaderSession {
     func failChange(turningOn on: Bool, reason: String) {
         generation += 1
         changing = nil
+        handingOver = false
+        restoreHandOverCard()
         failure = Failure(turningOn: on, reason: reason)
         cardFailure = card == nil ? nil : reason
     }
 
     // MARK: Row
 
-    func row(channelBusy: Bool) -> ScreenReaderRow {
+    /// `choices` are what the guest remembers of its screen reader. A reader
+    /// that is on is told before the image is said to have none.
+    func row(channelBusy: Bool, choices: ScreenReaderChoices) -> ScreenReaderRow {
         if let changing { return .switching(turningOn: changing) }
         if let failure { return .failed(turningOn: failure.turningOn, reason: failure.reason) }
-        if let state, !state.isInstalled { return .unavailable }
+        if let state, !state.isInstalled, !state.isOn { return .unavailable }
         // Nothing is asked while a transfer holds the channel, so what is not
         // known yet waits for it too.
         if channelBusy { return .waitsForTransfer }
         guard let state else { return readFailed ? .couldntCheck : .checking }
+        // Before Android has booted its settings say nothing of its services.
+        guard state.bootCompleted else { return .checking }
+        if state.readerIsUnknown(recorded: choices.lastReaders, notReaders: choices.notReaders) { return .onInAndroid }
         return state.isOn ? .on : .off
     }
 
     /// Whether the switch can be used now.
-    func canChange(channelBusy: Bool) -> Bool {
+    func canChange(channelBusy: Bool, choices: ScreenReaderChoices) -> Bool {
         guard changing == nil, !channelBusy, let state else { return false }
-        return state.isInstalled
+        return (state.isInstalled || state.isOn) && state.bootCompleted
+            && !state.readerIsUnknown(recorded: choices.lastReaders, notReaders: choices.notReaders)
     }
 }

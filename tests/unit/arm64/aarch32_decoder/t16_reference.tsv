@@ -63,8 +63,7 @@ first	last	form	llvm	soft	status	reason
 44fd	44fd	ADD_SP_r_T2	tADDspr	0	ok	none
 44fe	44fe	ADD_r_T2	tADDhirr	0	ok	none
 44ff	44ff	ADD_r_T2	tADDhirr	0	undefined	unpredictable
-4500	453f	CMP_r_T2	tCMPhir	0	undefined	unpredictable
-4540	4577	CMP_r_T2	tCMPhir	0	ok	none
+4500	4577	CMP_r_T2	tCMPhir	0	ok	none
 4578	457f	CMP_r_T2	tCMPhir	0	undefined	unpredictable
 4580	4586	CMP_r_T2	tCMPhir	0	ok	none
 4587	4587	CMP_r_T2	tCMPhir	0	undefined	unpredictable
@@ -197,7 +196,7 @@ b618	b618	SETPAN_T1	t2SETPAN	0	undefined	profile
 b619	b61f	SETPAN_T1	t2SETPAN	1	undefined	profile
 b620	b63f	Undefined	-	0	undefined	unallocated
 b640	b64f	SETEND_T1	-	0	undefined	profile
-b650	b650	SETEND_T1	tSETEND	0	undefined	profile
+b650	b650	SETEND_T1	tSETEND	0	nop	none
 b651	b657	SETEND_T1	-	0	undefined	profile
 b658	b658	SETEND_T1	tSETEND	0	undefined	profile
 b659	b65f	SETEND_T1	-	0	undefined	profile

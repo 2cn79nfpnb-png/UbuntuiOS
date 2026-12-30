@@ -144,11 +144,12 @@ The repaired GDM greeter was verified with a headless `gnome-shell --mode=gdm` r
 - **iOS 26+**: the app deployment target is iOS / iPadOS 26.0 on arm64.
 - **Refresh rate**: the Linux guest runs at 60 Hz.
 - **Retina mode**: default on (2×, 804×1556). Turn it off in Settings if you prefer the native-point mode or hit rendering problems.
+- **KVM inside the Linux guest is not supported**: UbuntuiOS runs Ubuntu through User-Mode Linux on iOS (user space, no EL2 / `/dev/kvm`). Docker containers can run, but nested KVM acceleration cannot; QEMU inside the guest would have to use TCG software emulation and is slow.
 - Upstream kernel / runtime capabilities (Docker, Wine, extra filesystems, etc.) depend on kernel configuration and memory and have not been individually verified on iPhone.
 
 ### Build
 
-> **Source note:** the current public **GNOME 50 build 4** is distributed through [Releases](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases). The `main` branch keeps the legacy LXQt / XFCE rootfs scripts; GNOME / GDM3 scripts and Retina-mode app changes live on the `ubuntu-desktop-gnome` branch. If you build from source, use that branch and include the GDM theme / icon alternatives fix described above.
+> **Source note:** the current public **GNOME 50 build 4** is distributed through [Releases](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases). `main` also carries the legacy LXQt / XFCE rootfs scripts; GNOME / GDM3 scripts and Retina-mode app changes live on the `ubuntu-desktop-gnome` branch. In December 2026 `main` was synced with upstream Kernarium `4c56c337` (newer CPU JIT / gadget and Virtio-GPU / Virgl / Venus updates), while keeping the UbuntuiOS rootfs and packaging changes; a build from this synced `main` must still be produced by CI before it is published as a Release.
 
 GitHub Actions workflow: [`.github/workflows/build-kernarium-ipa.yml`](.github/workflows/build-kernarium-ipa.yml)
 
@@ -316,11 +317,12 @@ sudo glmark2-drm              # 桌面 OpenGL / virgl 基准测试
 - **仅限 iOS 26+**：App 部署目标为 iOS / iPadOS 26.0，arm64。
 - **刷新率**：Linux guest 固定 60 Hz。
 - **Retina mode**：默认开启（2×，804×1556）；若更喜欢原生点对点模式或遇到渲染问题，可在设置中关闭。
+- **不支持在 Linux 客户机里使用 KVM**：UbuntuiOS 通过 User-Mode Linux 在 iOS 用户态运行 Ubuntu，没有 EL2 虚拟化，也没有 `/dev/kvm`。Docker 容器可以运行，但嵌套 KVM 加速不可用；客户机里的 QEMU 只能走 TCG 软件模拟，速度很慢。
 - 原版内核 / 运行时能力（Docker、Wine、额外文件系统等）取决于内核配置与内存，尚未在 iPhone 上逐一验证。
 
 ### 构建
 
-> **源码说明**：当前公开的 **GNOME 50 build 4** 通过 [Releases](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases) 分发。`main` 分支保留旧的 LXQt / XFCE rootfs 脚本；GNOME / GDM3 脚本与 Retina mode App 改动在 `ubuntu-desktop-gnome` 分支。自行构建请使用该分支，并确认包含上面提到的 GDM 主题 / 图标链接修复。
+> **源码说明**：当前公开的 **GNOME 50 build 4** 通过 [Releases](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases) 分发。`main` 分支也保留旧 LXQt / XFCE rootfs 脚本；GNOME / GDM3 脚本与 Retina mode App 改动在 `ubuntu-desktop-gnome` 分支。2026 年 12 月 `main` 已同步上游 Kernarium `4c56c337`（更新的 CPU JIT / gadget 与 Virtio-GPU / Virgl / Venus 改动），同时保留 UbuntuiOS 根镜像与打包脚本；同步后 `main` 的新 IPA 仍需经过 CI 构建后才会发布为 Release。
 
 GitHub Actions 工作流：[`.github/workflows/build-kernarium-ipa.yml`](.github/workflows/build-kernarium-ipa.yml)
 

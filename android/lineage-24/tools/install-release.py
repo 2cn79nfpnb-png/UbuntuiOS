@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/aot"))
 
 import release_artifact  # noqa: E402
 from release_common import (  # noqa: E402
+    PARTITIONS_SCHEMA,
     fail,
     load_manifest,
     payload_specs,
@@ -74,7 +75,15 @@ def main() -> None:
     if args.print_acceptance:
         if args.destination_root or args.acceptance or args.aot_artifact:
             fail("--print-acceptance takes only --source")
-        text = render_acceptance(load_manifest(source))
+        manifest = load_manifest(source)
+        # An accepted descriptor binds every partition of a new acceptance. The
+        # releases older descriptors accepted stay valid against those alone.
+        if manifest["schema_version"] < PARTITIONS_SCHEMA:
+            fail(
+                f"a schema {manifest['schema_version']} release records no digest of every "
+                f"partition and cannot be accepted anew; publish it as schema {PARTITIONS_SCHEMA}"
+            )
+        text = render_acceptance(manifest)
         with tempfile.TemporaryDirectory(prefix="print-acceptance.") as scratch:
             descriptor = Path(scratch) / "accepted-release.env"
             descriptor.write_text(text, encoding="utf-8")
@@ -89,7 +98,9 @@ def main() -> None:
                 # release is the one the tracked pin names. An accepted release that
                 # is installed later is history, bound by its descriptor instead.
                 verify_release(
-                    source, android_root, acceptance_path=descriptor,
+                    source,
+                    android_root,
+                    acceptance_path=descriptor,
                     pin=android_root / "metadata/magisk.env",
                 )
             finally:
@@ -117,9 +128,11 @@ def main() -> None:
         # An accepted descriptor that names this release selects its artifact.
         accepted = android_root / "metadata/accepted-aot.env"
         try:
-            if accepted.is_file() and release_artifact.read_accepted(accepted)[
-                "LINEAGE24_ACCEPTED_AOT_RELEASE_ID"
-            ] == manifest["release_id"]:
+            if (
+                accepted.is_file()
+                and release_artifact.read_accepted(accepted)["LINEAGE24_ACCEPTED_AOT_RELEASE_ID"]
+                == manifest["release_id"]
+            ):
                 aot_accepted = accepted
             release_artifact.verify(
                 aot_artifact, repo=outer_root, release=source, accepted=aot_accepted
@@ -133,9 +146,9 @@ def main() -> None:
     if destination.exists() or destination.is_symlink():
         fail("accepted release is already installed")
 
-    staging_parent = Path(tempfile.mkdtemp(
-        prefix=f".{manifest['directory_name']}.", dir=destination_root
-    ))
+    staging_parent = Path(
+        tempfile.mkdtemp(prefix=f".{manifest['directory_name']}.", dir=destination_root)
+    )
     staging_path = staging_parent / manifest["directory_name"]
     staging_path.mkdir()
     try:

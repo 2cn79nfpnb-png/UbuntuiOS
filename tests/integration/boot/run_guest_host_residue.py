@@ -7,8 +7,9 @@ poweroff; SIGTERM, which the guest's own handler turns into an exit; SIGHUP,
 which the host's handler takes; a guest panic; and SIGKILL, which nothing
 sees. The emulator keeps its management console in a uml-kern<pid> directory
 in its $TMPDIR and its per-run initrd beside it, so the runner gives every
-guest a private $TMPDIR. While a guest runs, its console must be a socket in
-its own directory there, and /tmp must hold nothing named for it. Once it has
+guest a private $TMPDIR. While a guest runs, that directory must be private to
+it, holding the console's socket unless the guest serves the one the launcher
+passes it, and /tmp must hold nothing named for it. Once it has
 ended, the private directory must be empty again and neither /tmp nor the
 user's temporary directory may hold anything named for it. A guest killed
 outright leaves its directories to the next emulator, which removes them as it
@@ -16,6 +17,7 @@ starts. The contract is docs/architecture.md (guest lifecycle).
 """
 
 from __future__ import annotations
+
 # Standalone runners must not leave source-adjacent bytecode caches.
 __import__("sys").dont_write_bytecode = True
 
@@ -61,9 +63,7 @@ class Residue:
         self.watched = [SHARED_TEMPORARY]
         if user is not None:
             self.watched.append(user)
-        self.before = {
-            directory: set(os.listdir(directory)) for directory in self.watched
-        }
+        self.before = {directory: set(os.listdir(directory)) for directory in self.watched}
 
     def new_entries(self, process_id: int) -> list[str]:
         """Entries created since the run began that are named for it."""
@@ -80,24 +80,25 @@ class Residue:
         directory = self.private / f"uml-kern{process_id}"
         try:
             details = os.lstat(directory)
+        except FileNotFoundError as error:
+            raise RuntimeError(f"the guest's console directory {directory} is missing") from error
+        if not stat.S_ISDIR(details.st_mode) or stat.S_IMODE(details.st_mode) != 0o700:
+            raise RuntimeError(f"{directory} is not a private console directory")
+        # A kernel that takes the socket the launcher passes it binds none.
+        said = guest.check_command("dmesg | grep 'mconsole (version' || true", 30)
+        passed = "initialized on the host's socket" in said
+        try:
             console = os.lstat(directory / "mconsole")
         except FileNotFoundError as error:
-            raise RuntimeError(
-                f"the guest's console is not in {directory}"
-            ) from error
-        if (
-            not stat.S_ISDIR(details.st_mode)
-            or stat.S_IMODE(details.st_mode) != 0o700
-            or not stat.S_ISSOCK(console.st_mode)
-        ):
-            raise RuntimeError(f"{directory} is not a private console")
+            if not passed:
+                raise RuntimeError(f"the guest's console is not in {directory}") from error
+        else:
+            if passed or not stat.S_ISSOCK(console.st_mode):
+                raise RuntimeError(f"{directory}/mconsole is not the guest's console: {said!r}")
 
     def require_exited_cleanly(self, process_id: int, arm: str) -> None:
         """The emulator's own cleanup, checked before the harness's."""
-        left = [
-            str(self.private / name)
-            for name in sorted(named_for(self.private, process_id))
-        ]
+        left = [str(self.private / name) for name in sorted(named_for(self.private, process_id))]
         left += self.new_entries(process_id)
         if left:
             raise RuntimeError(f"{arm}: the guest left {left}")
@@ -164,15 +165,10 @@ def run_killed_arm(arguments: argparse.Namespace, residue: Residue) -> None:
         successor = start(arguments)
         try:
             if directory.exists():
-                raise RuntimeError(
-                    "SIGKILL: the next emulator kept the killed run's "
-                    "directory"
-                )
+                raise RuntimeError("SIGKILL: the next emulator kept the killed run's directory")
             residue.require_running_cleanly(successor)
             end(successor, "poweroff")
-            residue.require_exited_cleanly(
-                successor.process_id, "after SIGKILL"
-            )
+            residue.require_exited_cleanly(successor.process_id, "after SIGKILL")
         finally:
             successor.close()
         residue.require_exited_cleanly(killed.process_id, "SIGKILL")
@@ -202,9 +198,7 @@ def main() -> int:
             run_arm(arguments, residue, arm)
         run_killed_arm(arguments, residue)
     except BaseException:
-        subprocess.run(
-            ["ls", "-laR", str(private)], stdin=subprocess.DEVNULL, check=False
-        )
+        subprocess.run(["ls", "-laR", str(private)], stdin=subprocess.DEVNULL, check=False)
         raise
     finally:
         shutil.rmtree(private, ignore_errors=True)

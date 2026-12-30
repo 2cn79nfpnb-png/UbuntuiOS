@@ -688,6 +688,10 @@
       "file": "fex-FEX_bugs.jsonl"
     },
     {
+      "name": "fex/FEX_bugs/two_byte_0xbx.asm",
+      "file": "fex-FEX_bugs.jsonl"
+    },
+    {
       "name": "fex/FEX_bugs/vcvtdq2ps_incorrect_size.asm",
       "file": "fex-FEX_bugs.jsonl"
     },
@@ -2676,6 +2680,14 @@
       "file": "fex-PrimaryGroup.jsonl"
     },
     {
+      "name": "fex/PrimaryGroup/2_C0_07_3.asm",
+      "file": "fex-PrimaryGroup.jsonl"
+    },
+    {
+      "name": "fex/PrimaryGroup/2_C0_07_4.asm",
+      "file": "fex-PrimaryGroup.jsonl"
+    },
+    {
       "name": "fex/PrimaryGroup/2_C1_00.asm",
       "file": "fex-PrimaryGroup.jsonl"
     },
@@ -2697,6 +2709,10 @@
     },
     {
       "name": "fex/PrimaryGroup/2_C1_07.asm",
+      "file": "fex-PrimaryGroup.jsonl"
+    },
+    {
+      "name": "fex/PrimaryGroup/2_C1_07_2.asm",
       "file": "fex-PrimaryGroup.jsonl"
     },
     {
@@ -2733,6 +2749,10 @@
     },
     {
       "name": "fex/PrimaryGroup/2_D0_07.asm",
+      "file": "fex-PrimaryGroup.jsonl"
+    },
+    {
+      "name": "fex/PrimaryGroup/2_D0_07_2.asm",
       "file": "fex-PrimaryGroup.jsonl"
     },
     {
@@ -4268,6 +4288,10 @@
       "file": "fex-..jsonl"
     },
     {
+      "name": "fex/Secondary/06_XX_00.asm",
+      "file": "fex-Secondary.jsonl"
+    },
+    {
       "name": "fex/Secondary/07_XX_00.asm",
       "file": "fex-Secondary.jsonl"
     },
@@ -5672,7 +5696,15 @@
       "file": "fex-VEX.jsonl"
     },
     {
+      "name": "fex/VEX/vaesdec256.asm",
+      "file": "fex-VEX.jsonl"
+    },
+    {
       "name": "fex/VEX/vaesdeclast.asm",
+      "file": "fex-VEX.jsonl"
+    },
+    {
+      "name": "fex/VEX/vaesdeclast256.asm",
       "file": "fex-VEX.jsonl"
     },
     {
@@ -5680,7 +5712,15 @@
       "file": "fex-VEX.jsonl"
     },
     {
+      "name": "fex/VEX/vaesenc256.asm",
+      "file": "fex-VEX.jsonl"
+    },
+    {
       "name": "fex/VEX/vaesenclast.asm",
+      "file": "fex-VEX.jsonl"
+    },
+    {
+      "name": "fex/VEX/vaesenclast256.asm",
       "file": "fex-VEX.jsonl"
     },
     {
@@ -9612,7 +9652,23 @@
       "file": "k-tests-single-instruction-tests-xor.jsonl"
     },
     {
+      "name": "repository/addr32-counts-xlat-moffs-and-masked-stores-in-long-mode.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
       "name": "repository/addr32-eip-relative.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/addr32-operands-across-4-gib-in-long-mode.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/addr32-rep-strings-in-long-mode.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/addr32-single-strings-zero-counts-and-wrap-in-long-mode.s",
       "file": "repository-cases.jsonl"
     },
     {
@@ -9628,7 +9684,59 @@
       "file": "repository-cases.jsonl"
     },
     {
+      "name": "repository/bit-strings-wrap-at-the-address-size.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-16-bit-addressing-and-loop.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-16-bit-implicit-operands-through-fs.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-16-bit-operands-across-64-kib.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-addresses-wrap-at-4-gib.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-and-long-mode-run-the-same-bytes.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-bit-offsets-wrap-at-4-gib.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-cmpxchg8b-across-16-byte-lines.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-read-across-4-gib.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-shift-and-multiply-flags.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-stack-wraps-at-4-gib.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/compat-vector-atomic-addresses-wrap-at-4-gib.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
       "name": "repository/far-transfers-switch-long-and-compatibility-mode.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/flags-read-after-shifts-and-multiplies.s",
       "file": "repository-cases.jsonl"
     },
     {
@@ -9641,6 +9749,10 @@
     },
     {
       "name": "repository/iret-resume-flag-clears-at-next-instruction.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/lahf-sahf-long-mode.s",
       "file": "repository-cases.jsonl"
     },
     {
@@ -9660,6 +9772,10 @@
       "file": "repository-cases.jsonl"
     },
     {
+      "name": "repository/multiply-flags-in-every-register-pair.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
       "name": "repository/pushf-stores-no-resume-flag.s",
       "file": "repository-cases.jsonl"
     },
@@ -9668,7 +9784,31 @@
       "file": "repository-cases.jsonl"
     },
     {
+      "name": "repository/rdtscp-aux-dependent-consumer.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/rdtscp-bracketed-by-rdtsc.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
       "name": "repository/segment-selectors-load-and-describe-linux-segments.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/shift-counts-of-every-size.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/shift-flags-in-every-register.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/shuffle-controls-take-every-value.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/shuffle-split-read-fault-keeps-destination.s",
       "file": "repository-cases.jsonl"
     },
     {
@@ -9717,6 +9857,34 @@
     },
     {
       "name": "repository/sse-reciprocal-estimates-special-inputs.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/vaes-round-state-and-key-aliases.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/vaes-split-read-fault-keeps-destination.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/vaes-vex-lanes-and-operands.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/vpclmulqdq-register-xor-span.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/vpclmulqdq-split-read-fault-keeps-destination.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/vpclmulqdq-vex-lanes-and-operands.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/vpclmulqdq-xor-fault-keeps-completed-product.s",
       "file": "repository-cases.jsonl"
     },
     {
@@ -9825,6 +9993,10 @@
     },
     {
       "name": "repository/xsave-moves-mxcsr-with-the-sse-and-avx-components.s",
+      "file": "repository-cases.jsonl"
+    },
+    {
+      "name": "repository/xsaveopt-at-layout-boundary.s",
       "file": "repository-cases.jsonl"
     }
   ]

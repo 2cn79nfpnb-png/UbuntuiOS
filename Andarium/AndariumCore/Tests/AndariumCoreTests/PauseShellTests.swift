@@ -21,6 +21,7 @@ private final class ShellEffects: PauseEffects {
     var resumesAsked = 0
     var suspends = 0
     var quiesces: [String] = []
+    var hostSettles = 0
     var gpuHolds = 0
     var gpuReleases = 0
     /// What the guest's processor time reads; nil is a reading that cannot be
@@ -31,6 +32,7 @@ private final class ShellEffects: PauseEffects {
     func releaseGuestGPU() { gpuReleases += 1 }
     func flushGuest(until deadline: DispatchTime?) {}
     func quiesceGuest(reason: String, until deadline: DispatchTime?) { quiesces.append(reason) }
+    func settleHostForTermination(until deadline: DispatchTime?) { hostSettles += 1 }
     func resumeGuest(finished: @escaping @MainActor () -> Void) {
         resumesAsked += 1
         pending.append(finished)
@@ -170,21 +172,22 @@ private final class ShellRig {
         var result: T?
     }
 
-    /// Waits for `task` for at most `seconds` and returns nil at the bound,
-    /// whether or not the task ever finishes: a structured join (a task group
-    /// with a timer child) cannot end before a child that waits on a callback
-    /// that never comes, because cancelling does not end a suspended
-    /// continuation. The task is watched from a task of its own and polled
-    /// against a deadline, so the join returns at the bound with an issue
-    /// for the caller to record; a task still suspended then is left behind.
-    func join<T: Sendable>(_ task: Task<T, Never>, within seconds: Double = 10) async -> T? {
+    /// Waits for `task` for at most `turns` polls of 5 ms and returns nil at
+    /// the bound, whether or not the task ever finishes: a structured join (a
+    /// task group with a timer child) cannot end before a child that waits on
+    /// a callback that never comes, because cancelling does not end a
+    /// suspended continuation. The task is watched from a task of its own and
+    /// polled, so the join returns at the bound with an issue for the caller
+    /// to record; a task still suspended then is left behind. The bound counts
+    /// the join's own turns, not host time, which the package's other tests
+    /// can hold for longer than any bound here.
+    func join<T: Sendable>(_ task: Task<T, Never>, within turns: Int = 2000) async -> T? {
         let outcome = Outcome<T>()
         Task { @MainActor in
             outcome.result = await task.value
             outcome.finished = true
         }
-        let deadline = ContinuousClock.now + .seconds(seconds)
-        while !outcome.finished, ContinuousClock.now < deadline {
+        for _ in 0..<turns where !outcome.finished {
             try? await Task.sleep(for: .milliseconds(5))
         }
         guard outcome.finished else {
@@ -229,8 +232,7 @@ struct PauseShellTests {
     /// The run ends while the retry waits for its wake, and the runtime never
     /// returns that resume: the retry returns anyway, with nothing done to
     /// the guest, because its pause ended with the run.
-    @Test(.timeLimit(.minutes(1)))
-    func theRetryOfARunThatEndedReturnsWithoutItsWakeBeingAnswered() async throws {
+    @Test func theRetryOfARunThatEndedReturnsWithoutItsWakeBeingAnswered() async throws {
         let rig = try ShellRig()
         #expect(rig.guest.beginSpacePause())
         let retry = rig.settle()
@@ -239,7 +241,7 @@ struct PauseShellTests {
 
         rig.guest.guestDidEnd()
         let suspends = rig.effects.suspends
-        guard let result = await rig.join(retry, within: 2) else {
+        guard let result = await rig.join(retry, within: 400) else {
             Issue.record("the retry stayed suspended behind the wake of a run that ended")
             return
         }
@@ -250,8 +252,7 @@ struct PauseShellTests {
     /// The person resumes the guest while the retry waits for its wake: the
     /// pause is over, and the retry does not wait for a callback that may not
     /// come.
-    @Test(.timeLimit(.minutes(1)))
-    func thePersonsResumeEndsTheRetryThatWaitsForItsWake() async throws {
+    @Test func thePersonsResumeEndsTheRetryThatWaitsForItsWake() async throws {
         let rig = try ShellRig()
         #expect(rig.guest.beginSpacePause())
         let retry = rig.settle()
@@ -260,7 +261,7 @@ struct PauseShellTests {
 
         let resumed = rig.guest.resumeFromSpacePause(finished: {})
         #expect(resumed)
-        guard let result = await rig.join(retry, within: 2) else {
+        guard let result = await rig.join(retry, within: 400) else {
             Issue.record("the retry stayed suspended behind a wake after the person's resume")
             return
         }

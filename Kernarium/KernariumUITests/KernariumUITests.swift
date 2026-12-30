@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+import UIKit
 import XCTest
 
 final class KernariumUITests: XCTestCase {
@@ -146,8 +147,7 @@ final class KernariumUITests: XCTestCase {
         }
         XCTAssertFalse(
             guest.frame.intersects(controls.frame),
-            "the guest view \(guest.frame) lies under the window controls " +
-                "\(controls.frame)"
+            "the guest view \(guest.frame) lies under the window controls " + "\(controls.frame)"
         )
         attachScreenshot(of: app, named: "guest-below-window-controls")
     }
@@ -155,7 +155,8 @@ final class KernariumUITests: XCTestCase {
     /// Where iPadOS draws no window controls over the content, in Full
     /// Screen Apps and in a window zoomed to the screen, the guest view
     /// needs no margin and begins at the top of the safe area, 32 points
-    /// down on an iPad mini. The margin of a window (75 points there) must
+    /// down on an iPad mini and below the sensor housing, where the status
+    /// bar ends, on an iPhone. The margin of a window (75 points there) must
     /// not outlive the window: Multitasking switching a running application
     /// to Full Screen Apps once left it in place. The switch itself is
     /// checked on a device through the automation host; see
@@ -179,11 +180,18 @@ final class KernariumUITests: XCTestCase {
             )
         }
         let window = app.windows.firstMatch
+        var safeAreaTop: CGFloat = 40
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            // An iPhone's safe area ends a few points below its status bar.
+            let statusBar = springboard.statusBars.firstMatch
+            XCTAssertTrue(statusBar.waitForExistence(timeout: 5))
+            safeAreaTop = statusBar.frame.maxY - window.frame.minY + 12
+        }
         XCTAssertLessThanOrEqual(
             guest.frame.minY - window.frame.minY,
-            40,
-            "the guest view \(guest.frame) keeps a margin below the top of " +
-                "the window \(window.frame) with no window controls"
+            safeAreaTop,
+            "the guest view \(guest.frame) keeps a margin below the top of "
+                + "the window \(window.frame) with no window controls"
         )
         attachScreenshot(of: app, named: "guest-without-window-controls")
     }

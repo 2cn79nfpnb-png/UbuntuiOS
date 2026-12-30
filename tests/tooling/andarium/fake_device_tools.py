@@ -14,13 +14,25 @@ fake ``idevicecrashreport -u UDID DIRECTORY`` empties the store into its
 directory (``FAKE_REPORT_MOVE`` ``keep``: nothing, ``lose``: empties it and
 writes nothing, as a mover that ignores a failed write would). ``FAKE_UDID``
 is the hardware UDID ``info details`` reports (``none``: no UDID, ``fail``: an
-error); ``FAKE_REPORT_LIST`` (``fail``, ``garbage``) and ``FAKE_REPORT_COPY``
+error) and ``FAKE_TRANSPORT`` its transport (``wired``, the default;
+``localNetwork``; ``none``: the answer names none). ``FAKE_TRANSPORT_AFTER_COPY``
+is the transport from the first recorded ``device copy from`` on, and
+``FAKE_DETAILS_AFTER_COPY=fail`` makes ``info details`` fail from then on
+(``answer-then-fail``: it prints its answer and exits 1), and
+``FAKE_TRANSPORT_LAYOUT=properties`` reports it as devicectl's
+``properties.connection`` only, with no deprecated ``connectionProperties``.
+``FAKE_REPORT_LIST`` (``fail``, ``garbage``) and ``FAKE_REPORT_COPY``
 (``fail``, ``short``, ``rename``) break the listing and the copy, and a failure
 prints an invented report name on stderr. Other ``FAKE_*`` variables choose a
 failure: ADB (``never-ready``), CONSOLE (``silent`` after power off), AUTH
 (``missing`` line), AOT (``other-release``: the component is not entered;
 ``silent``: no line about it), FOCUS (``alert`` or ``stuck``), GUEST (``dies``)
-and LOCKED. ``FAKE_LAUNCH_STATES`` lists the launch state of each ``am start -W``
+and LOCKED. ``FAKE_START_DELAY`` holds the console's start line back that many
+seconds (``FAKE_START_LINE`` ``missing``: it never comes), and
+``FAKE_CODESIGN_SECONDS`` makes the signature check that slow.
+A fake that waits (the console, the tunnel) ends when the process that started
+it is gone, so a test killed without cleanup leaves none of them running.
+``FAKE_LAUNCH_STATES`` lists the launch state of each ``am start -W``
 in order (COLD when the list ends or names none): HOT prints no
 ``Displayed`` line, as a launch that resumes a running activity does on the
 guest, NONE prints no ``LaunchState`` line, and NOMARK reports COLD but logs
@@ -33,16 +45,14 @@ touches a device.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import pathlib
-import signal
-import socket
 import sys
 import time
 
 STATE = pathlib.Path(os.environ["FAKE_STATE"])
+PARENT = os.getppid()
 START_AFTER_SECONDS = 20
 CHILD = "DEVICECTL_CHILD_"
 LOGCAT = (
@@ -69,10 +79,31 @@ def recorded() -> list[str]:
     return tools
 
 
+def recorded_commands(tool: str, prefix: list[str]) -> list[dict]:
+    """The recorded commands of ``tool`` whose arguments start with ``prefix``."""
+    log = STATE / "commands.jsonl"
+    found = []
+    for line in log.read_text().splitlines() if log.exists() else []:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if entry["tool"] == tool and entry["args"][: len(prefix)] == prefix:
+            found.append(entry)
+    return found
+
+
+def orphaned() -> bool:
+    """Whether the process that started this fake is gone: a test the system
+    ended runs no cleanup, so the console and the tunnel it started would wait
+    for ever. A parent that was gone before the fake read its pid left it the
+    child of init (pid 1), which no test is."""
+    return PARENT == 1 or os.getppid() != PARENT
+
+
 def start_after(tool: str, arguments: list[str]) -> None:
     """Honor FAKE_START_AFTER; give up after START_AFTER_SECONDS."""
-    launching = (tool == "xcrun"
-                 and arguments[1:4] == ["device", "process", "launch"])
+    launching = tool == "xcrun" and arguments[1:4] == ["device", "process", "launch"]
     held, _, other = os.environ.get("FAKE_START_AFTER", "").partition(":")
     if held != ("launch" if launching else tool):
         return
@@ -140,10 +171,14 @@ def info_files(arguments: list[str]) -> int:
     if override.exists():
         emit_json(arguments, override.read_text())
         return 0
-    files = [{"relativePath": name,
-              "resources": {"isDirectory": False, "isSymbolicLink": False},
-              "metadata": {"size": len(name.encode())}}
-             for name in crash_logs()]
+    files = [
+        {
+            "relativePath": name,
+            "resources": {"isDirectory": False, "isSymbolicLink": False},
+            "metadata": {"size": len(name.encode())},
+        }
+        for name in crash_logs()
+    ]
     emit_json(arguments, json.dumps({"result": {"files": files}}))
     return 0
 
@@ -154,16 +189,34 @@ def info_details(arguments: list[str]) -> int:
         print("ERROR: no such device", file=sys.stderr)
         return 1
     hardware = {} if udid == "none" else {"udid": udid}
-    emit_json(arguments, json.dumps({"result": {
+    transport = os.environ.get("FAKE_TRANSPORT", "wired")
+    later = os.environ.get("FAKE_TRANSPORT_AFTER_COPY")
+    if later and recorded_commands("devicectl", ["device", "copy", "from"]):
+        transport = later
+    broken = (
+        os.environ.get("FAKE_DETAILS_AFTER_COPY")
+        if recorded_commands("devicectl", ["device", "copy", "from"])
+        else None
+    )
+    if broken == "fail":
+        print("ERROR: the device is not answering", file=sys.stderr)
+        return 1
+    result = {
         "identifier": "00000000-0000-0000-0000-000000000000",
-        "properties": {"hardware": hardware}}}))
-    return 0
+        "properties": {"hardware": hardware},
+        "deviceProperties": {"name": os.environ.get("FAKE_DEVICE_NAME", "Fake iOS device")},
+    }
+    if transport != "none" and os.environ.get("FAKE_TRANSPORT_LAYOUT") == "properties":
+        result["properties"]["connection"] = {"transportType": transport}
+    elif transport != "none":
+        result["connectionProperties"] = {"transportType": transport}
+    emit_json(arguments, json.dumps({"result": result}))
+    return 1 if broken == "answer-then-fail" else 0
 
 
 def copy_from(arguments: list[str]) -> int:
     """One report into the destination path, which is a file."""
-    source, target = option(arguments, "--source"), option(
-        arguments, "--destination")
+    source, target = option(arguments, "--source"), option(arguments, "--destination")
     mode = os.environ.get("FAKE_REPORT_COPY")
     if mode == "fail":
         leak("copy refused")
@@ -199,18 +252,29 @@ def idevicecrashreport(arguments: list[str]) -> int:
 
 
 def launch(arguments: list[str]) -> int:
+    import signal  # only a launch handles signals; every other call is a process of its own
+
     environment = {
-        name[len(CHILD):]: value
-        for name, value in os.environ.items() if name.startswith(CHILD)
+        name[len(CHILD) :]: value for name, value in os.environ.items() if name.startswith(CHILD)
     }
-    record("launch", arguments, environment=environment)
     signal.signal(signal.SIGINT, lambda *_: terminate())
     signal.signal(signal.SIGTERM, lambda *_: terminate())
-    print("Andarium thermal state: phase=start state=nominal uptime=2.0",
-          flush=True)
+    if diagnostic := os.environ.get("FAKE_DEVICE_DIAGNOSTIC"):
+        print(diagnostic, flush=True)
+    record("launch", arguments, environment=environment)
+    if refusal := os.environ.get("FAKE_GUEST_REFUSAL"):
+        print(refusal, flush=True)
+        while not orphaned():
+            time.sleep(0.1)
+        return 130
+    # An application that is slow to start, or that never says it started.
+    time.sleep(float(os.environ.get("FAKE_START_DELAY", "0")))
+    if os.environ.get("FAKE_START_LINE") != "missing":
+        # Recorded before it is printed: whoever has read the line acted after it.
+        record("start-line", [])
+        print("Andarium thermal state: phase=start state=nominal uptime=2.0", flush=True)
     if os.environ.get("FAKE_AUTH") != "missing":
-        print("Kernarium: ADB authorization is off for this launch",
-              flush=True)
+        print("Kernarium: ADB authorization is off for this launch", flush=True)
     aot = os.environ.get("FAKE_AOT")
     # A device console ends its lines with a carriage return and a line feed.
     ending = "\r\n" if os.environ.get("FAKE_CONSOLE_EOL") == "crlf" else "\n"
@@ -228,16 +292,22 @@ def launch(arguments: list[str]) -> int:
         if environment.get("ANDARIUM_AOT") == "0":
             say("Darwin AOT: not entered: the launch states no release")
         elif aot == "other-release":
-            say("Darwin AOT: not entered: manifest digest differs "
-                "(blob 0123456789ab, booted ba9876543210)")
+            say(
+                "Darwin AOT: not entered: manifest digest differs "
+                "(blob 0123456789ab, booted ba9876543210)"
+            )
         else:
-            say("Darwin AOT: entered release 20261121-los24-r29 "
-                "(blob 391176192 bytes, 60 libraries)")
+            say(
+                "Darwin AOT: entered release 20261121-los24-r29 "
+                "(blob 391176192 bytes, 60 libraries)"
+            )
     if os.environ.get("FAKE_GUEST_LINE"):
         # The guest's own console is relayed into the same stream: a line that
         # carries the emulator's words behind the kernel's timestamp is the guest's.
-        say("[   12.345678][    T1] init: Darwin AOT: entered release 20261121-los24-r29 "
-            "(blob 391176192 bytes, 60 libraries)")
+        say(
+            "[   12.345678][    T1] init: Darwin AOT: entered release 20261121-los24-r29 "
+            "(blob 391176192 bytes, 60 libraries)"
+        )
     focus = os.environ.get("FAKE_FOCUS")
     if focus:
         print("Andarium: application inactive", flush=True)
@@ -250,9 +320,11 @@ def launch(arguments: list[str]) -> int:
     restarted = False
     rewrite = None
     while not (STATE / "poweroff").exists():
+        if orphaned():
+            return 130
         if not restarted and (STATE / "workload-ran").exists():
             restarted = True
-            rewrite = after_the_work(aot, say)
+            rewrite = after_the_work(aot, say, ending)
         time.sleep(0.02)
     if rewrite is not None:
         # The run is reading the console while it waits for the runtime's end:
@@ -264,10 +336,10 @@ def launch(arguments: list[str]) -> int:
             handle.seek(begin)
             handle.write(b"#" * (end - begin - 1) + b"\n")
     if os.environ.get("FAKE_CONSOLE") == "silent":
-        while True:
+        while not orphaned():
             time.sleep(0.1)
-    print("Andarium thermal state: phase=finish state=fair uptime=99.0",
-          flush=True)
+        return 130
+    print("Andarium thermal state: phase=finish state=fair uptime=99.0", flush=True)
     print("Andarium: runtime returned 0", flush=True)
     return 0
 
@@ -275,13 +347,15 @@ def launch(arguments: list[str]) -> int:
 RESTART_MARKER = "guest restarting (command 'shell', restart 1)"
 ENTERED_LINE = "Darwin AOT: entered release 20261121-los24-r29 (blob 391176192 bytes, 60 libraries)"
 BANNER_LINE = "[    9.000000][    T0] Linux version 6.18.1 (kernarium@host) #1 SMP"
-HELD_LINE = ("Kernarium: the restarted guest waits until the application releases its GPU "
-             "requests or resumes the guest")
+HELD_LINE = (
+    "Kernarium: the restarted guest waits until the application releases its GPU "
+    "requests or resumes the guest"
+)
 RELEASED_LINE = "Kernarium: the restarted guest may boot"
 ANSWERED_LINE = "Kernarium: restart 1: the new guest's console answers"
 
 
-def after_the_work(aot: str | None, say):
+def after_the_work(aot: str | None, say, ending: str):
     """What the console shows once the measured work has run (FAKE_AOT):
     ``restart-refused`` another start's line that refuses the blob;
     ``restart-nothing`` the launcher's restart marker and nothing after it;
@@ -292,14 +366,15 @@ def after_the_work(aot: str | None, say):
     that the new guest's console answers, with ``-half`` half a word of the line;
     ``second-boot`` a kernel banner and no line, ``second-boot-entered`` a line and a
     banner. FAKE_CONSOLE_MEDDLE then does what another process
-    may to the console file this tool's output goes to: ``truncate`` cuts out
+    may to the runner's held console file: ``truncate`` cuts out
     what was written just now, ``replace`` rotates the file away and leaves one
     that holds what it held before, ``append`` writes a refusal to it, and ``rewrite``
     (returned to the caller, which does it once the run has been reading) writes
     ordinary text of the same length over what was written just now."""
-    path = fcntl.fcntl(1, fcntl.F_GETPATH, b"\0" * 1024).split(b"\0", 1)[0].decode()
-    before = os.fstat(1).st_size
-    snapshot = pathlib.Path(path).read_bytes()
+    meddle = os.environ.get("FAKE_CONSOLE_MEDDLE")
+    if meddle:
+        (path,) = pathlib.Path(os.environ["FAKE_ARTIFACT_ROOT"]).glob("*/console.log")
+        snapshot = path.read_bytes()
     lines = {
         "restart-refused": ["Darwin AOT: not entered: the launch states no release"],
         "restart-nothing": [RESTART_MARKER],
@@ -317,18 +392,28 @@ def after_the_work(aot: str | None, say):
     if aot in ("restart-half", "restart-answered-half"):
         sys.stdout.write("Darwin AOT: entered rel" if aot == "restart-half" else "Darwin AO")
         sys.stdout.flush()
-    meddle = os.environ.get("FAKE_CONSOLE_MEDDLE")
+    if not meddle:
+        return None
+    # The runner now filters stdout through a pipe. Wait for the bytes the
+    # fake just emitted to reach the held file before changing that file.
+    before = len(snapshot)
+    end = before + sum(len((line + ending).encode()) for line in lines)
+    deadline = time.monotonic() + 5
+    while path.stat().st_size < end:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("the fake console did not reach the held file")
+        time.sleep(0.01)
     if meddle == "truncate":
-        os.ftruncate(1, before)
+        os.truncate(path, before)
     elif meddle == "replace":
-        os.rename(path, path + ".rotated")
-        pathlib.Path(path).write_bytes(snapshot)
+        path.rename(path.with_suffix(".log.rotated"))
+        path.write_bytes(snapshot)
     elif meddle == "append":
         # Longer than what this tool writes after it, so that it is not written over.
         with open(path, "ab") as handle:
             handle.write(("Darwin AOT: not entered: " + "x" * 400 + "\n").encode())
     elif meddle == "rewrite" and lines:
-        return path, before, os.fstat(1).st_size
+        return path, before, end
     return None
 
 
@@ -338,29 +423,33 @@ def terminate() -> None:
 
 
 def iproxy(arguments: list[str]) -> int:
+    import socket  # only the tunnel listens; every other call is a process of its own
+
     record("iproxy", arguments)
     if os.environ.get("FAKE_IPROXY") == "fail":
-        print("no device found", file=sys.stderr)
+        print(os.environ.get("FAKE_DEVICE_DIAGNOSTIC", "no device found"), file=sys.stderr)
         return 1
     port = int(arguments[-1].split(":")[0])
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", port))
         listener.listen(4)
-        while True:
+        while not orphaned():
             time.sleep(0.1)
+    return 130
 
 
 def adb(arguments: list[str]) -> int:
-    record("adb", arguments,
-           server=os.environ.get("ANDROID_ADB_SERVER_PORT"))
+    record("adb", arguments, server=os.environ.get("ANDROID_ADB_SERVER_PORT"))
     if arguments[:1] == ["-s"]:
         arguments = arguments[2:]
     never = os.environ.get("FAKE_ADB") == "never-ready"
     command = arguments[0]
+    diagnostic = os.environ.get("FAKE_DEVICE_DIAGNOSTIC")
+    if diagnostic and command == "logcat" and ("-d" in arguments or "-g" in arguments):
+        print(diagnostic)
     if command == "connect":
-        print(f"{'failed to connect' if never else 'connected'} to "
-              f"{arguments[1]}")
+        print(f"{'failed to connect' if never else 'connected'} to {arguments[1]}")
     elif command == "get-state":
         if never:
             print("error: device offline", file=sys.stderr)
@@ -369,12 +458,12 @@ def adb(arguments: list[str]) -> int:
     elif command == "push":
         source = pathlib.Path(arguments[1])
         if os.environ.get("FAKE_ADB_PUSH") == "fail":
-            print("adb: error: failed to copy " + source.name,
-                  file=sys.stderr)
+            print("adb: error: failed to copy " + source.name, file=sys.stderr)
             return 1
         (STATE / "pushed").mkdir(exist_ok=True)
-        (STATE / "pushed" / pathlib.PurePosixPath(arguments[2]).name
-         ).write_bytes(source.read_bytes())
+        (STATE / "pushed" / pathlib.PurePosixPath(arguments[2]).name).write_bytes(
+            source.read_bytes()
+        )
     elif command == "logcat":
         launched = STATE / "launched"
         launches = launched.read_text().splitlines() if launched.exists() else []
@@ -387,17 +476,19 @@ def adb(arguments: list[str]) -> int:
             for launch in launches[skip:]:
                 component, state = launch.split()
                 package = component.split("/", 1)[0]
-                text = LOGCAT.format(
-                    component=component, displayed=f"{package}/.Main")
+                text = LOGCAT.format(component=component, displayed=f"{package}/.Main")
                 if state in ("HOT", "NOMARK"):
                     # A resumed activity is started but never "displayed".
-                    text = "".join(line for line in text.splitlines(True)
-                                   if "Displayed" not in line)
+                    text = "".join(
+                        line for line in text.splitlines(True) if "Displayed" not in line
+                    )
                 sys.stdout.write(text)
         elif "-g" in arguments:
             for buffer in ("main", "system", "crash"):
-                print(f"{buffer}: ring buffer is 256 KiB (254 KiB consumed), "
-                      "max entry 5120 B, max payload 4068 B")
+                print(
+                    f"{buffer}: ring buffer is 256 KiB (254 KiB consumed), "
+                    "max entry 5120 B, max payload 4068 B"
+                )
     elif command == "shell":
         return shell(arguments[1])
     return 0
@@ -410,8 +501,7 @@ def fresh_guest() -> bool:
 
 def wizard_disabled() -> bool:
     # FAKE_PROVISION=ignored: a guest that takes no change from the helper.
-    return (STATE / "wizard-disabled").exists() \
-        and os.environ.get("FAKE_PROVISION") != "ignored"
+    return (STATE / "wizard-disabled").exists() and os.environ.get("FAKE_PROVISION") != "ignored"
 
 
 def wizard_running() -> bool:
@@ -424,8 +514,10 @@ STATUS_BAR = """\
   mDisableRecords.size=2
 {wizard}    [0] userId=0 what1=0x00000000 what2=0x00000000 pkg=com.android.systemui token=android.os.BinderProxy@d59b6af
 """
-WIZARD_BAR_RECORD = ("    [1] userId=0 what1=0x03A50000 what2=0x00000000 "
-                     "pkg=org.lineageos.setupwizard token=android.os.BinderProxy@2065e8e\n")
+WIZARD_BAR_RECORD = (
+    "    [1] userId=0 what1=0x03A50000 what2=0x00000000 "
+    "pkg=org.lineageos.setupwizard token=android.os.BinderProxy@2065e8e\n"
+)
 
 
 def settings(words: list[str]) -> None:
@@ -441,6 +533,7 @@ def settings(words: list[str]) -> None:
 
 
 def shell(text: str) -> int:
+    diagnostic = os.environ.get("FAKE_DEVICE_DIAGNOSTIC")
     if text == "getprop sys.boot_completed":
         polls = STATE / "boot-polls"
         count = int(polls.read_text()) + 1 if polls.exists() else 1
@@ -465,19 +558,27 @@ def shell(text: str) -> int:
         if wizard_running():
             print("1445")
     elif text == "dumpsys statusbar":
-        print(STATUS_BAR.format(disabled="0x3a50000" if wizard_running() else "0x0",
-                                wizard=WIZARD_BAR_RECORD if wizard_running() else ""))
+        print(
+            STATUS_BAR.format(
+                disabled="0x3a50000" if wizard_running() else "0x0",
+                wizard=WIZARD_BAR_RECORD if wizard_running() else "",
+            )
+        )
     elif text.startswith("cmd package resolve-activity --brief"):
         print("priority=0 preferredOrder=0 match=0x108000 specificIndex=-1")
-        print("org.lineageos.setupwizard/.SetupWizardActivity"
-              if fresh_guest() and not wizard_disabled()
-              else "com.android.launcher3/.uioverrides.QuickstepLauncher")
+        print(
+            "org.lineageos.setupwizard/.SetupWizardActivity"
+            if fresh_guest() and not wizard_disabled()
+            else "com.android.launcher3/.uioverrides.QuickstepLauncher"
+        )
     elif text in ("reboot -p", "svc power shutdown"):
         (STATE / "poweroff").write_text(text)
     elif text.startswith("sh /data/local/tmp/"):
         (STATE / "workload-ran").write_text(text)
         time.sleep(0.5)
         print("workload ran")
+        if diagnostic:
+            print(diagnostic, file=sys.stderr)
         print(f"ANDARIUM_SCRIPT_EXIT:{os.environ.get('FAKE_SCRIPT_EXIT', 0)}")
     elif text.startswith(("am start -W -n ", "am start -S -W -n ")):
         component = text.split()[-1]
@@ -490,6 +591,8 @@ def shell(text: str) -> int:
         if " -S " in text:
             print(f"Stopping: {component.split('/', 1)[0]}")
         print("Status: ok")
+        if diagnostic:
+            print(diagnostic)
         if state != "NONE":
             print(f"LaunchState: {'COLD' if state == 'NOMARK' else state}")
         print("TotalTime: 321")
@@ -507,9 +610,9 @@ def main() -> int:
         return devicectl(arguments[1:])
     if tool == "codesign":
         record("codesign", arguments)
+        time.sleep(float(os.environ.get("FAKE_CODESIGN_SECONDS", "0")))
         return 0
-    return {"iproxy": iproxy, "adb": adb,
-            "idevicecrashreport": idevicecrashreport}[tool](arguments)
+    return {"iproxy": iproxy, "adb": adb, "idevicecrashreport": idevicecrashreport}[tool](arguments)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import SwiftUI
 struct HomeView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
     /// The notes zoom out of the ribbon and back into it.
     @Namespace private var whatsNewZoom
     let hints: ScreenHints
@@ -16,7 +17,8 @@ struct HomeView: View {
         @Bindable var model = model
         NavigationStack {
             GeometryReader { geo in
-                let wide = geo.size.width >= 700
+                let arrangement = HomeArrangement(size: geo.size)
+                let wide = arrangement != .narrow
                 Group {
                     if model.guest != nil, let fold = model.fold,
                         let pages = HomePages(fold, frame: geo.frame(in: .global))
@@ -25,28 +27,27 @@ struct HomeView: View {
                     } else if model.guest != nil {
                         ScrollViewReader { proxy in
                             ScrollView {
-                                if wide && geo.size.width > geo.size.height {
-                                    wideLayout
-                                } else if wide {
-                                    tallLayout
-                                } else {
-                                    narrowLayout
+                                switch arrangement {
+                                case .wide: wideLayout
+                                case .tall: tallLayout
+                                case .narrow: narrowLayout
                                 }
                             }
                             .onAppear {
-                                if let target = hints.scrollTarget {
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                                        proxy.scrollTo(target, anchor: .bottom)
-                                    }
-                                }
+                                scrollOnAppear(proxy)
                             }
                         }
+                        .readAfterStart()
                         .safeAreaBar(edge: .bottom) { startBar(wide: wide) }
                     } else {
                         WelcomeView()
                     }
                 }
             }
+            // Home has no field of its own, so a keyboard that a sheet or an
+            // alert brings up (docked or floating) neither shortens the space
+            // the arrangement is chosen from nor lifts Start.
+            .ignoresSafeArea(.keyboard)
             .background(Color(.systemGroupedBackground))
             // The control under the JIT status comes and goes with the wait:
             // the rows below it slide instead of jumping.
@@ -74,10 +75,10 @@ struct HomeView: View {
                 case .create: NewGuestSheet()
                 case .resize: ResizeSheet()
                 case .system: SystemSheet()
-                case .resolution: ResolutionSheet()
-                case .screenArea: ScreenAreaSheet()
+                case .display: PresentedDisplaySheet(model: model)
                 case .info: InfoSheet(page: hints.infoPage)
                 case .snapshots: SnapshotsSheet()
+                case .profiles: ProfilesSheet()
                 case .whatsNew:
                     WhatsNewSheet(opening: model.whatsNew)
                         .modifier(ZoomFrom(id: Self.ribbonID, namespace: whatsNewZoom, enabled: !reduceMotion))
@@ -88,7 +89,7 @@ struct HomeView: View {
                 }
             }
             .environment(model)
-            .foldSheet(model)
+            .homeSheetPlacement(kind, model)
         }
         #if FEEDBACK_MAIL
         .sendFeedbackSheet(model)
@@ -96,21 +97,59 @@ struct HomeView: View {
         .microphoneAccessAlert()
         .locationAccessAlert()
         .cameraAccessAlert()
-        .bluetoothAccessAlert()
+        .localNetworkAccessAlert()
         .rootWarningAlert()
         .rootSafeStartAlert()
+        .faceIDQuestions()
+        .clipboardSetupSheet()
+        .virtualMachineAlerts()
         .alert("Erase virtual machine?", isPresented: $model.confirmingErase) {
             Button("Erase virtual machine", role: .destructive) { model.erase() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(SnapshotWords.eraseMessage(snapshots: model.snapshots.count).keepingTogether)
         }
+        .alert(
+            incompleteStorageWords?.title ?? "",
+            isPresented: Binding(get: { model.incompleteStorage != nil }, set: { if !$0 { model.incompleteStorage = nil } }),
+            presenting: model.incompleteStorage
+        ) { pending in
+            // UI owed: a plain alert with the draft words (KeyStoreWords) until
+            // the key store's own screens exist.
+            ForEach(pending.refusal.actions, id: \.self) { action in
+                switch action {
+                case .repair: Button(KeyStoreWords.repairButton) { model.repairIncompleteStorage(pending) }
+                case .erase: Button(KeyStoreWords.eraseButton, role: .destructive) { model.eraseIncompleteStorage() }
+                case .tryAgain: Button(KeyStoreWords.tryAgainButton) { model.retrySetUp(pending) }
+                case .notNow: Button(KeyStoreWords.notNowButton, role: .cancel) {}
+                }
+            }
+        } message: { pending in
+            Text(KeyStoreWords.words(for: pending.refusal).body)
+        }
         .alert(StartSpaceWords.title, isPresented: $model.startBlocked) {
+            // Snapshots hold space: where there are some, managing them is the way to more.
+            if !model.snapshots.isEmpty {
+                Button(SnapshotWords.manageAccessibility) {
+                    model.sheet = model.machines == nil ? .snapshots : .profiles
+                }
+            }
             Button("OK", role: .cancel) {}
         } message: {
-            Text(StartSpaceWords.message(
-                neededBytes: Limits.startReserveBytes, freeBytes: model.host.freeStorageBytes, device: model.host.name).keepingTogether)
+            Text(
+                SnapshotWords.lowSpaceText(
+                    hasSnapshots: !model.snapshots.isEmpty,
+                    startReserve: Formats.size(bytes: model.startBlockedNeededBytes), device: model.host.name
+                ).keepingTogether)
         }
+        .alert(StorageSizeWords.largest(gib: model.largestStorageGiB), isPresented: $model.largestStorageSizeShowing) {
+            Button("OK", role: .cancel) {}
+        }
+    }
+
+    /// The words of the alert that follows a refused Set Up (draft).
+    private var incompleteStorageWords: (title: String, body: String)? {
+        model.incompleteStorage.map { KeyStoreWords.words(for: $0.refusal) }
     }
 
     // MARK: Layouts
@@ -133,6 +172,7 @@ struct HomeView: View {
             .padding(.top, 8)
             .padding(.bottom, 20)
         }
+        .readAfterStart()
         .safeAreaBar(edge: .bottom) { startBar(wide: false) }
         let second = ScrollViewReader { proxy in
             ScrollView {
@@ -151,24 +191,47 @@ struct HomeView: View {
                 .padding(.bottom, 20)
             }
             .onAppear {
-                if let target = hints.scrollTarget {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        proxy.scrollTo(target, anchor: .bottom)
-                    }
-                }
+                scrollOnAppear(proxy)
             }
         }
+        .readAfterStart()
         if pages.upright {
+            // The fold is the display's own: the left page is `pages.first` wide in every language. A language
+            // that reads right to left puts the page read first on the right, so the pages swap places.
+            let reversed = layoutDirection == .rightToLeft
             HStack(spacing: 0) {
-                first.frame(width: pages.first)
+                if reversed {
+                    second.readingDirection(layoutDirection).frame(width: pages.first)
+                } else {
+                    first.frame(width: pages.first)
+                }
                 Color.clear.frame(width: pages.gap)
-                second.frame(width: pages.second)
+                if reversed {
+                    first.readingDirection(layoutDirection).frame(width: pages.second)
+                } else {
+                    second.frame(width: pages.second)
+                }
             }
+            .physicalSides()
         } else {
             VStack(spacing: 0) {
                 first.frame(height: pages.first)
                 Color.clear.frame(height: pages.gap)
                 second.frame(height: pages.second)
+            }
+        }
+    }
+
+    /// What Home scrolls to as it shows: the JIT row after a Stop at the boot
+    /// screen's question, else the screen's own hint (a preview's).
+    private func scrollOnAppear(_ proxy: ScrollViewProxy) {
+        if model.jitRowFocusPending {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                proxy.scrollTo("performance", anchor: .center)
+            }
+        } else if let target = hints.scrollTarget {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                proxy.scrollTo(target, anchor: .bottom)
             }
         }
     }
@@ -226,26 +289,30 @@ struct HomeView: View {
         .frame(maxWidth: .infinity)
     }
 
-    /// Performance (120 Hz and JIT), right below Virtual machine, and Background
+    /// Performance (JIT), right below Virtual machine, and Background
     /// (what Android does when Andarium is left) below it.
     @ViewBuilder
     private var developmentSections: some View {
         HomePerformanceSection()
+        #if !NO_BACKGROUND_MODES
         BackgroundSection()
+        #endif
     }
 
     /// Capabilities, Root and Backup: what the guest may use.
     @ViewBuilder
     private var guestSections: some View {
         CapabilitiesSection()
-        RootSection()
+        SecuritySection()
         BackupSection()
     }
 
     @ViewBuilder
     private var notices: some View {
         @Bindable var model = model
-        // A newer version of Andarium comes first among the notices.
+        // The answer to the icon the person just opened comes first.
+        ProfileIconCard()
+        // A newer version of Andarium comes before the other notices.
         AppUpdateCard()
         // An app an icon, Shortcuts, Search or Siri asked to open waits for the
         // answer the notices below ask: the card says which, above them.
@@ -280,7 +347,7 @@ struct HomeView: View {
                 symbol: "externaldrive.badge.exclamationmark", color: .orange,
                 title: String(localized: "\(Formats.size(bytes: model.host.freeStorageBytes)) free on this \(model.host.name)"),
                 text: SnapshotWords.lowSpaceText(
-                    hasSnapshots: model.snapshots.count > 0, startReserve: Formats.size(bytes: Limits.startReserveBytes),
+                    hasSnapshots: !model.snapshots.isEmpty, startReserve: Formats.size(bytes: model.nextStartReserveBytes),
                     device: model.host.name)
             )
         }
@@ -345,9 +412,16 @@ struct HomeView: View {
                     onClose: { withAnimation { model.notice = nil } }
                 )
             case .sessionEnded(let ended):
+                let asking = model.offersSendFeedback ? ended.textAskingForFeedback : nil
                 NoticeCard(
                     symbol: "exclamationmark.triangle.fill", color: .orange,
-                    title: ended.title, text: ended.text,
+                    title: ended.title, text: asking ?? ended.text,
+                    action: asking.map { _ in
+                        NoticeAction(
+                            label: String(localized: "Send feedback", table: "Feedback"),
+                            identifier: "home-crash-send-feedback",
+                            perform: { model.openSendFeedback() })
+                    },
                     onClose: { withAnimation { model.notice = nil } }
                 )
             }
@@ -374,8 +448,15 @@ struct HomeView: View {
                 .transition(
                     reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity)
                 )
+                // VoiceOver reads it after the content, as it did before Start came first.
+                .accessibilityElement(children: .contain)
+                .accessibilitySortPriority(-2)
             }
             StartButton()
+            if model.carriesNoSystem {
+                NoSystemNote()
+                    .accessibilityIdentifier("home-start-blocked")
+            }
         }
         .frame(maxWidth: wide ? 520 : .infinity)
         .padding(.horizontal, 16)
@@ -401,6 +482,14 @@ struct HomeView: View {
     }
 }
 
+private extension View {
+    /// VoiceOver reads this part of Home after Start, which follows the title in its order: the
+    /// button stays at the foot of the screen, and a person who opens Home reaches it first.
+    func readAfterStart() -> some View {
+        accessibilityElement(children: .contain).accessibilitySortPriority(-1)
+    }
+}
+
 /// The main action starts Android normally.
 struct StartButton: View {
     @Environment(AppModel.self) private var model
@@ -421,9 +510,18 @@ struct StartButton: View {
         .glassEffect(.regular.tint(Color.accentColor).interactive(), in: .capsule)
         .opacity(blocked ? 0.4 : 1)
         .disabled(blocked)
+        .accessibilityIdentifier("home-start")
+        #if !NO_JIT
+        // Home's call to StikDebug is waiting for a debugger: Start comes back
+        // when it ends, and the JIT row says where the wait stands.
+        .accessibilityHint(model.jitCoordinator.startWaitsForStikDebug ? JitStatusLook.waitingHint : "")
+        #endif
     }
 
-    private var blocked: Bool { !model.plan.allowsStart || !model.host.runsGuestGraphics }
+    private var blocked: Bool {
+        !model.plan.allowsStart || !model.host.runsGuestGraphics || model.carriesNoSystem
+            || model.jitCoordinator.startWaitsForStikDebug
+    }
 
     private var title: String {
         guard model.guest != nil, model.plan.allowsStart else { return String(localized: "Start") }
@@ -498,15 +596,35 @@ struct IconTile: View {
     }
 }
 
+/// Why Start and Set up virtual machine are off in a copy that carries no system: the alert at launch says it once,
+/// this stays.
+private struct NoSystemNote: View {
+    var body: some View {
+        Text(
+            "Install Andarium again to set up a virtual machine. Any existing virtual machine is erased if you delete Andarium first."
+        )
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// First launch: there is no guest yet.
 struct WelcomeView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         // While the device is bent a half can be shorter than the column: it
-        // scrolls only then.
+        // scrolls only then, unless there are profiles or a notice card. With
+        // those the column can be taller than the smallest iPhone, more so in
+        // a language with longer words, so it scrolls there too, and keeps its
+        // place while it fits.
         column
-            .scrollsWhenTall()
+            .scrollsWhenTall(
+                always: model.machines != nil || model.entitlementNoticeShowing != nil || !model.host.runsGuestGraphics
+                    || model.carriesNoSystem
+            )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onCardHalf(.welcome)
     }
@@ -533,6 +651,12 @@ struct WelcomeView: View {
                     .frame(maxWidth: 400)
                     .padding(.top, 20)
             }
+            // A profile with no virtual machine yet can be asked for another's app.
+            if model.machines?.elsewhere != nil {
+                ProfileIconCard()
+                    .frame(maxWidth: 400)
+                    .padding(.top, 20)
+            }
             Button {
                 model.sheet = .create
             } label: {
@@ -541,8 +665,18 @@ struct WelcomeView: View {
                     .frame(width: 220, height: 50)
             }
             .buttonStyle(.glassProminent)
-            .disabled(!model.host.runsGuestGraphics)
+            .disabled(!model.host.runsGuestGraphics || model.carriesNoSystem)
             .padding(.top, 28)
+            if model.carriesNoSystem {
+                NoSystemNote()
+                    .frame(maxWidth: 400)
+                    .padding(.top, 12)
+                    .accessibilityIdentifier("welcome-setup-blocked")
+            }
+            // A first start can be of another profile: the way to the others.
+            ProfileLaunchCapsule()
+                .frame(maxWidth: 400)
+                .padding(.top, 28)
             Spacer(minLength: 20)
             Label("\(Formats.size(bytes: model.host.freeStorageBytes)) free on this \(model.host.name)", systemImage: "internaldrive")
                 .font(.footnote)
@@ -558,6 +692,8 @@ struct NoticeAction {
     let label: String
     var hint: String?
     var identifier: String?
+    /// The button does nothing now, and says so as Start does.
+    var disabled = false
     let perform: () -> Void
 }
 
@@ -569,6 +705,8 @@ struct NoticeCard: View {
             .controlSize(.small)
             .accessibilityHint(action.hint ?? "")
             .accessibilityIdentifier(action.identifier ?? "")
+            .opacity(action.disabled ? 0.4 : 1)
+            .disabled(action.disabled)
     }
 
     let symbol: String
@@ -750,6 +888,8 @@ struct EraseCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        // A copy with no usable system cannot delete the guest's files (`AppModel.erase`).
+        .disabled(model.carriesNoSystem)
         .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 26))
     }
 }
@@ -766,6 +906,20 @@ struct ZoomFrom: ViewModifier {
             content.navigationTransition(.zoom(sourceID: id, in: namespace))
         } else {
             content
+        }
+    }
+}
+
+private extension View {
+    /// Where a sheet of Home's stands on the folding phone. Display gives
+    /// itself the whole height while VoiceOver runs, so it places itself
+    /// (`PresentedDisplaySheet`): a placement out here would override that one.
+    @ViewBuilder
+    func homeSheetPlacement(_ kind: SheetKind, _ model: AppModel) -> some View {
+        if kind == .display {
+            self
+        } else {
+            foldSheet(model)
         }
     }
 }

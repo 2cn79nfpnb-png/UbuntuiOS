@@ -15,8 +15,7 @@ namespace uml::cpu::arm64::jit::detail {
  * since they were last given back: the writable mapping holds an entry for
  * each, which costs the process a page on an iOS device until they go.
  * Sixteen are kept; the sixteenth gives them all back. The set belongs to
- * whoever patches the arena (the v2 backend's link state), not to the arena,
- * which the legacy backend's three arenas would each carry. */
+ * the v2 link state that patches the arena. */
 class PatchedPageSet final {
 public:
 	static constexpr std::size_t batch = 16;
@@ -62,6 +61,10 @@ public:
 		/* Set on a failed store that recycling the link table would let
 		 * succeed, as opposed to a full arena. */
 		bool links_exhausted{};
+		/* Alignment within the arena, excluding slab head and skipped space. */
+		std::size_t placement_padding_bytes{};
+		std::uint64_t copy_ticks{};
+		std::uint64_t invalidate_ticks{};
 
 		[[nodiscard]] explicit operator bool() const noexcept
 		{
@@ -78,17 +81,26 @@ public:
 	[[nodiscard]] bool valid() const noexcept;
 	/* The bytes the arena holds. */
 	[[nodiscard]] std::size_t size() const noexcept { return size_; }
+	[[nodiscard]] bool has_slabs() const noexcept { return slab_bytes_ != 0; }
 	/* Cuts the arena into slabs of `slab_bytes`, each beginning with a copy
 	 * of `thunk` (position-independent code that the blocks of its slab
 	 * branch to), so that a branch reaches the thunks from anywhere in its
 	 * slab, whatever the distance between the arena and the image. A slab's
 	 * copy is written, in the window that stores the first block placed in
 	 * the slab, after every reset(); a block lies wholly in one slab, after
-	 * its copy. `thunk` must stay valid for the arena's life. Called before
-	 * the first store; an arena that never calls it keeps one run of blocks
-	 * and writes no copy. */
+	 * its copy.
+	 *
+	 * A `routine`, position-independent as well, is what the BLs of a block's
+	 * cold_routine relocations reach: a slab's copy of it is written by the
+	 * first store_block of such a block into the slab after a reset(), in
+	 * front of the block, so an arena that holds none of them pays nothing.
+	 *
+	 * `thunk` and `routine` must stay valid for the arena's life. Called
+	 * before the first store; an arena that never calls it keeps one run of
+	 * blocks and writes no copy. */
 	void enable_slabs(std::span<const std::uint32_t> thunk,
-		std::size_t slab_bytes) noexcept;
+		std::size_t slab_bytes,
+		std::span<const std::uint32_t> routine = {}) noexcept;
 	/* Where the next block of `bytes` is stored, and the start of its slab's
 	 * thunk copy (null without slabs): what store() will do, without doing
 	 * it, so that a block can be given its branch displacements first. Null
@@ -113,8 +125,13 @@ public:
 	 * in the same JIT write window as code publication. Records of exited
 	 * address spaces stay in the table until the caller recycles it, so a
 	 * table that holds records but has no room for this block's fails the
-	 * store; only an empty table too small for the block publishes unlinked
-	 * exits.
+	 * store (`links_exhausted`); only an empty table too small for the block
+	 * publishes unlinked exits. With `allow_unlinked` the table's full state
+	 * never fails a store: the block takes the records that fit, its own
+	 * first, and an exit whose target has none points at `empty_link` and
+	 * leaves for the executor. The missing records are never made later: a
+	 * record leaves only with the whole table, together with the code that
+	 * holds its address.
 	 */
 	[[nodiscard]] StoredBlock store_block(
 		std::uint64_t key,
@@ -123,7 +140,9 @@ public:
 		std::span<const std::uintptr_t> values,
 		JitBlockLinkTable &links,
 		JitBlockLink &empty_link,
-		unsigned long generation = 0) noexcept;
+		unsigned long generation = 0,
+		bool allow_unlinked = false,
+		[[maybe_unused]] bool measure_phases = false) noexcept;
 	void activate_link(JitBlockLink &link,
 		const JitBlockLinkActivation &activation) noexcept;
 	void deactivate_links(
@@ -144,8 +163,9 @@ public:
 	 * the address is not a word the arena has stored. */
 	[[nodiscard]] bool patch_word(void *address, std::uint32_t word,
 				      PatchedPageSet &patched) noexcept;
-	/* Gives back the pages of `patched`: the owner does it before the arena
-	 * resets, so that the fill that wrote them ends with them given back. */
+	/* Gives back the pages of `patched`, a call for each run of pages that
+	 * follow each other: the owner does it before the arena resets, so that
+	 * the fill that wrote them ends with them given back. */
 	void give_back_patched(PatchedPageSet &patched) noexcept;
 
 	[[nodiscard]] static bool available() noexcept;
@@ -164,10 +184,15 @@ private:
 	std::size_t retired_{};
 	/* The slabs (enable_slabs): zero without them. */
 	std::span<const std::uint32_t> thunk_{};
+	std::span<const std::uint32_t> routine_{};
 	std::size_t slab_bytes_{};
 	/* The slabs, counted from the first, whose thunk copy has been written
 	 * since the last reset. */
 	std::size_t slabs_written_{};
+	/* Where the routine's newest copy of this fill begins: only the slab the
+	 * next block goes to can need it, as used_ only grows until reset(). */
+	static constexpr std::size_t no_routine = static_cast<std::size_t>(-1);
+	std::size_t routine_at_{no_routine};
 
 	/* The offset the next block of `bytes` takes: the next 16-byte boundary,
 	 * moved past a slab's thunk copy and into the next slab when it would

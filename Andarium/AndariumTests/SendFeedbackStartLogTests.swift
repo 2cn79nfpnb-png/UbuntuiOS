@@ -27,8 +27,6 @@ struct SendFeedbackStartLogTests {
     /// reach the log.
     private static let key = "QAAAAGJ4Z0n2Hq+Lx0aT/m8nR4sJ0d5bYwV9cE7uKf3PzQ1yM6hS2oXkUa8tNvB5rLq=="
     private static let serial = "K7QX2M9T4R"
-    /// The salt the Bluetooth controller derives its peers' addresses from: the host's alone.
-    private static let bluetoothSalt = "3b9f0a41c67d52e8a1904cf7be2358d6f01a7c34e9b8d5026ac1f7e38b4d9065"
 
     /// The row's remove button, in the language of the run (the application's own words).
     private static var removeLabel: String { String(localized: "Remove start log", table: "Feedback") }
@@ -181,12 +179,13 @@ struct SendFeedbackStartLogTests {
         return try contents(of: try #require(sheet.form.attachments.items.first))
     }
 
-    @Test func aRecordThatEndedOrIsAnotherProcessesOrBeganBeforeTheRunIsNotQuoted() throws {
+    @Test func aRecordOfAnotherProcessOrBootIsNotQuoted() throws {
         let fixture = try fixture()
         let quote = "[  102.9] init: starting service 'netd'..."
         for (name, write) in [
-            ("an ended record", { try fixture.writeRecord(output: Self.output, state: "ended", end: "stopped") }),
-            ("a restart's end", { try fixture.writeRecord(output: Self.output, state: "ended", end: "restarted") }),
+            ("another boot's end", {
+                try fixture.writeRecord(output: Self.output, state: "ended", end: "restarted", restarts: 3)
+            }),
             ("another process", { try fixture.writeRecord(output: Self.output, pid: getpid() + 1) }),
             ("an earlier boot", { try fixture.writeRecord(output: Self.output, restarts: 3) }),
         ] as [(String, () throws -> Void)] {
@@ -215,18 +214,29 @@ struct SendFeedbackStartLogTests {
         #expect(try logText(fixture).contains(quote))
     }
 
+    @Test func theEndedRecordOfThisStartIsQuotedOnTheBootScreen() throws {
+        let fixture = try fixture()
+        try fixture.writeRecord(output: Self.output, state: "ended", end: "failed")
+        let text = try logText(fixture)
+        let record = try #require(text.split(separator: "\n").first { $0.hasPrefix("Record:") })
+        let fields = record.split(whereSeparator: \.isWhitespace)
+        #expect(fields.contains("present") && fields.contains("state=ended") && fields.contains("end=failed"))
+        #expect(text.contains(" — ended session record:\n"))
+        #expect(text.contains("starting service 'netd'"))
+    }
+
     @Test func aRestartOfTheGuestMovesTheBootTheLogQuotesToTheNextOne() throws {
         let fixture = try fixture()
         try fixture.writeRecord(output: Self.output)
-        #expect(fixture.app.startOutput()?.contains("zygote") == true)
+        #expect(fixture.app.startSessionRecord().record?.kernelOutput?.contains("zygote") == true)
         // The runtime reports the restart before it begins the next record: until it does, the file holds the
         // boot before, which has ended or says the count before.
         fixture.app.guestRestartsCounted(1)
-        #expect(fixture.app.startOutput() == nil)
+        #expect(fixture.app.startSessionRecord().record?.kernelOutput == nil)
         try fixture.writeRecord(output: Self.output, state: "ended", end: "restarted")
-        #expect(fixture.app.startOutput() == nil)
+        #expect(fixture.app.startSessionRecord().record?.kernelOutput == nil)
         try fixture.writeRecord(output: "[    1.0] init: the next boot\n", restarts: 1)
-        #expect(fixture.app.startOutput() == "[    1.0] init: the next boot\n")
+        #expect(fixture.app.startSessionRecord().record?.kernelOutput == "[    1.0] init: the next boot\n")
     }
 
     /// A start binds the record to its own run, of this process, and counts the restarts again from none.
@@ -239,9 +249,9 @@ struct SendFeedbackStartLogTests {
         fixture.app.start(.normal)
         let binding = try #require(fixture.app.bootRecord)
         #expect(binding.processID == Int(getpid()) && binding.restarts == 0)
-        #expect(fixture.app.startOutput() == nil, "the record that was there is not the run's")
+        #expect(fixture.app.startSessionRecord().record?.kernelOutput == nil, "the record that was there is not the run's")
         try fixture.writeRecord(output: Self.output, started: started + 1)
-        #expect(fixture.app.startOutput() != nil)
+        #expect(fixture.app.startSessionRecord().record?.kernelOutput != nil)
         fixture.app.guestRestartsCounted(2)
         #expect(fixture.app.bootRecord?.restarts == 2)
     }
@@ -274,8 +284,8 @@ struct SendFeedbackStartLogTests {
         let driver = try #require(fixture.app.driver as? StubDriver)
         driver.identifiers = GuestIdentifiers(
             serial: Self.serial, adbKey: Self.key,
-            hardwareAddresses: [[0x02, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E], [0x0A, 0x51, 0x62, 0x73, 0x84, 0x95]],
-            timeZones: ["America/Argentina/Buenos_Aires"], bluetoothSalt: Self.bluetoothSalt)
+            hardwareAddresses: [[0x02, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E]],
+            timeZones: ["America/Argentina/Buenos_Aires"])
         let uuid = "12345678-1234-4abc-8def-123456789abc"
         try fixture.writeRecord(
             output: """
@@ -284,12 +294,11 @@ struct SendFeedbackStartLogTests {
                 [    3.0] eth0: IPv6 duplicate address fe80::1a:2bff:fe3c:4d5e used by 02:1a:2b:3c:4d:5e detected!
                 [    4.0] EXT4-fs (ubdb1): mounted filesystem \(uuid) r/w with ordered data mode. Quota mode: none.
                 [    5.0] eth0: 10.0.2.15 at 05:04:50
-                [    6.0] bluetooth: controller 0a:51:62:73:84:95 salt \(Self.bluetoothSalt)
 
                 """)
         let text = try logText(fixture)
         for value in [
-            Self.serial, "Buenos_Aires", Self.key, "QAAAAGJ4", "fe80::1a", "02:1a:2b", uuid, "0a:51:62", Self.bluetoothSalt,
+            Self.serial, "Buenos_Aires", Self.key, "QAAAAGJ4", "fe80::1a", "02:1a:2b", uuid,
         ] {
             #expect(!text.contains(value), "\(value) in \(text)")
         }
@@ -341,7 +350,8 @@ struct SendFeedbackStartLogTests {
         let sheet = fixture.sheet()
         sheet.offerStartLog()
         let text = try contents(of: try #require(sheet.form.attachments.items.first))
-        let printed = try #require(text.components(separatedBy: "at most):\n").last)
+        let heading = try #require(text.range(of: " — session record:\n"))
+        let printed = text[heading.upperBound...]
         #expect(printed.utf8.count <= SendFeedbackStartLog.outputLimit + 1)
         #expect(printed.hasSuffix("message 399 of this boot\n") && !printed.contains("message 0 of"))
         sheet.close()
@@ -424,15 +434,8 @@ struct SendFeedbackStartLogTests {
 
     // MARK: The sheet
 
-    private func button(labelled label: String, in node: NSObject, depth: Int = 0) -> NSObject? {
-        if node.accessibilityLabel == label, node.accessibilityTraits.contains(.button) { return node }
-        guard depth < 64 else { return nil }
-        var children = (node.accessibilityElements ?? []).compactMap { $0 as? NSObject }
-        if let view = node as? UIView { children += view.subviews }
-        for child in children {
-            if let found = button(labelled: label, in: child, depth: depth + 1) { return found }
-        }
-        return nil
+    private func button(labelled label: String, in node: NSObject) -> NSObject? {
+        ScreenTree.button(labelled: label, in: node)
     }
 
     /// The sheet's own task makes the log, in the application as well as in the

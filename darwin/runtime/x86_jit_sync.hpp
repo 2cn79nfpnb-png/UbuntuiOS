@@ -25,7 +25,8 @@ namespace x86_jit_sync_detail {
  * changes behind, none of which touches a translation, so each capacity
  * covers what the address space remembers of its kind. */
 constexpr std::size_t mapping_change_capacity = 4096;
-constexpr std::size_t code_change_capacity = 1024;
+constexpr std::size_t code_change_capacity =
+	DARWIN_UML_STATIC_X86_CODE_CHANGE_CAPACITY;
 
 /* The first `count` records of `records` as the engine's ranges, in
  * `ranges`. */
@@ -42,8 +43,9 @@ template<typename Range, typename Record, std::size_t Capacity>
 } // namespace x86_jit_sync_detail
 
 /* Hands the engine what changed in the address space since it last ran in
- * it: the ranges while the address space can still name them, everything
- * once it cannot. */
+ * it: the ranges while the address space can still name them. Once it cannot,
+ * every mapping, and for code the question which of the engine's pages
+ * changed. */
 template<typename Engine, typename Scope>
 void sync_x86_jit_engine(Engine &engine, const Scope &execution,
 	unsigned long generation, ::uml::cpu::x86_64::ExecutionMode mode,
@@ -97,7 +99,11 @@ void sync_x86_jit_engine(Engine &engine, const Scope &execution,
 				execution.context(), code_seen, coded.data(),
 				coded.size(), &current);
 		if (count < 0) {
-			changes.all_code = true;
+			/* Further behind than the history names ranges. */
+			changes.code_history_lost = true;
+			changes.changed_pages =
+				&darwin_uml_static_vm_execution_context_code_pages_changed;
+			changes.changed_pages_context = execution.context();
 		} else {
 			changes.code_ranges = x86_jit_sync_detail::guest_ranges(coded,
 				static_cast<std::size_t>(count), code_ranges);

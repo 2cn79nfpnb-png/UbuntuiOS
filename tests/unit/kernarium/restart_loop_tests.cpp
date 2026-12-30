@@ -5,18 +5,21 @@
  * stop flag, the hold on the next boot, the loop guard (the early window and
  * the boots that never finished) and the runtime's restart events.
  */
+#include "KernariumPortForwardGate.hpp"
 #include "KernariumRestartLoop.hpp"
 #include "named_tests.hpp"
 #include "require.hpp"
 #include "watchdog.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -70,6 +73,9 @@ public:
     unsigned refusals {};
     /* Building the boot numbered this fails (-1: none does). */
     int failStart {-1};
+    /* What the machine says that failure was; the library's runtime error
+     * when empty. */
+    std::optional<int> startFailureResult;
     bool endUnknown {};
     std::atomic_bool stop {};
     std::atomic_bool held {};
@@ -80,6 +86,7 @@ public:
     bool runWaitsForBooted {};
     /* Runs after the call is recorded; a test uses it to act at a moment. */
     std::function<void(FakeMachine&, const std::string&)> onCall;
+    std::function<void(bool)> onRunAttempt;
 
     [[nodiscard]] std::vector<std::string> calls() const
     {
@@ -112,12 +119,24 @@ public:
 
     [[nodiscard]] unsigned polls() const { return polls_.load(); }
 
-    bool startBoot(unsigned restarts) override
+    bool startBoot(unsigned restarts, bool) override
     {
         record("start " + std::to_string(restarts));
         restarts_ = restarts;
         entered_.store(false);
         return static_cast<int>(restarts) != failStart;
+    }
+
+    int startBootFailure() noexcept override
+    {
+        return startFailureResult.value_or(
+            kernarium::restart::Machine::startBootFailure());
+    }
+
+    void setRunAttemptActive(bool active) override
+    {
+        if (onRunAttempt)
+            onRunAttempt(active);
     }
 
     int enter() override
@@ -176,6 +195,12 @@ public:
         return clock_;
     }
 
+    void advanceClock(Clock::duration elapsed)
+    {
+        std::lock_guard lock(mutex_);
+        clock_ += elapsed;
+    }
+
     void say(const std::string& message) noexcept override
     {
         std::lock_guard lock(mutex_);
@@ -185,6 +210,20 @@ public:
     void restarting(unsigned restarts) noexcept override
     {
         record("began " + std::to_string(restarts));
+    }
+
+    void restartLoopStopped(const std::string& message) noexcept override
+    {
+        record("loop-stopped");
+        std::lock_guard lock(mutex_);
+        loopStopped_ = message;
+    }
+
+    /* What the machine was told when the guard stopped the loop. */
+    [[nodiscard]] std::string loopStopped() const
+    {
+        std::lock_guard lock(mutex_);
+        return loopStopped_;
     }
 
     bool consoleAnswers() noexcept override
@@ -222,6 +261,7 @@ private:
     std::condition_variable booted_;
     std::vector<std::string> calls_;
     std::vector<std::string> said_;
+    std::string loopStopped_;
     Boot current_;
     Clock::time_point clock_;
     unsigned restarts_ {};
@@ -331,6 +371,76 @@ void aRefusedHandBackIsRetriedThreeTimesFiveHundredMillisecondsApart()
     require(contains(hopeless.said(),
                 "unable to boot the restarted guest: -4"),
             "the refusal was not reported");
+}
+
+void aHandBackRetryReassertsForwardEligibility()
+{
+    enum class Restart { normal, recovery, paused };
+    for (const auto restarted : {Restart::normal, Restart::recovery, Restart::paused}) {
+        FakeMachine machine;
+        machine.script = {restarts(restarted == Restart::recovery ? "recovery" : ""),
+                          powersOff()};
+        machine.refusals = 1;
+        kernarium::PortForwardGate gate;
+        bool recovery = false;
+        bool listening = false;
+        const auto publish = [&](bool open, bool) {
+            listening = open;
+            return 0;
+        };
+        machine.onRunAttempt = [&](bool active) {
+            (void)gate.setBootEligible(active && !recovery, publish);
+        };
+        std::vector<bool> listeningOnEntry;
+        machine.onCall = [&](FakeMachine& self, const std::string& call) {
+            if (call == "start 1")
+                recovery = restarted == Restart::recovery;
+            if (call == "pause 500") {
+                require(!listening, "forwards stayed open between run attempts");
+                if (restarted == Restart::paused) {
+                    (void)gate.pause(publish);
+                    self.held.store(true);
+                }
+            }
+            if (call == "wait-held")
+                self.held.store(false);
+            if (call == "enter") {
+                require(!self.held.load(), "the retry entered during a hold");
+                listeningOnEntry.push_back(listening);
+            }
+        };
+        require(kernarium::restart::run(machine, quickly) == 0,
+                "a hand-back refusal followed by a successful retry failed");
+        require(machine.count("start 1") == 2U && machine.count("pause 500") == 1U,
+                "the retry did not prepare a fresh boot");
+        require(machine.called("wait-held") == (restarted == Restart::paused),
+                "the retry did not recheck the lifecycle hold");
+        require((listeningOnEntry == std::vector<bool>{
+                    true, restarted != Restart::recovery, restarted == Restart::normal}),
+                "the hand-back retry did not restore the correct forward gate");
+        require(!listening, "forwards stayed open after the successful retry ended");
+    }
+}
+
+void anUnconfirmedWakeStillReleasesTheLifecycle()
+{
+    Lifecycle lifecycle;
+    lifecycle.quiesce();
+    kernarium::PortForwardGate gate;
+    const auto publish = [](bool, bool) { return 0; };
+    (void)gate.setBootEligible(true, publish);
+    (void)gate.pause(publish);
+
+    int confirmed = 0;
+    kernarium::restart::resumeAfterWake(lifecycle, -ETIMEDOUT, [&](int result) {
+        confirmed = result;
+        gate.resume(result, publish);
+    });
+    require(confirmed == -ETIMEDOUT, "forward confirmation missed the wake failure");
+    require(!gate.open() && gate.waitingForResume(),
+            "an unconfirmed wake allowed forwarding");
+    require(!lifecycle.quiesced() && !lifecycle.held(),
+            "an unconfirmed wake left the application lifecycle held");
 }
 
 void theFirstBootIsNeverRetried()
@@ -528,6 +638,16 @@ void fiveEarlyRestartsInARowEndTheLoopWithItsOwnResult()
                 "the guest restarted 5 times in a row within 15 s of "
                 "booting; not booting it again"),
             "the loop guard's end was not logged");
+    // The session record says the loop stopped the guest, with the reason
+    // the log gave, once, after the services of the last guest were gone.
+    require(machine.count("loop-stopped") == 1U,
+            "the guard's stop was not handed to the machine exactly once");
+    require(machine.loopStopped() ==
+                "the guest restarted 5 times in a row within 15 s of "
+                "booting; not booting it again",
+            "the machine was not told why the loop stopped");
+    require(machine.calls().back() == "loop-stopped",
+            "the machine was told of the stop before its services ended");
     require(KERNARIUM_RUNTIME_RESULT_RESTART_LOOP < -UML_EMULATOR_RUNTIME_ERROR,
             "the loop result collides with a uml_emulator error");
     /* The applications name the host's refusal of the guest's memory by its
@@ -537,6 +657,22 @@ void fiveEarlyRestartsInARowEndTheLoopWithItsOwnResult()
                 KERNARIUM_RUNTIME_RESULT_MEMORY_REFUSED !=
                     KERNARIUM_RUNTIME_RESULT_RESTART_LOOP,
             "the memory-refused result collides with another result");
+}
+
+void aStopThatArrivesAsTheLastGuestsServicesEndIsTheUsersNotTheLoops()
+{
+    FakeMachine machine;
+    machine.script = {restarts("", 3s)};
+    // The fifth guest ends the loop; the quit arrives while its services stop.
+    machine.onCall = [](FakeMachine& self, const std::string& call) {
+        if (call == "stop-services" && self.count("stop-services") == 5U)
+            self.stop.store(true);
+    };
+    require(kernarium::restart::run(machine, quickly) == 0,
+            "a quit during the last guest's stop did not end as the user's");
+    require(machine.count("loop-stopped") == 0U,
+            "the session record was told that the loop stopped a guest the "
+            "user quit");
 }
 
 /* The status the library returns for a run the host refused for want of
@@ -670,6 +806,8 @@ void restartsAfterFinishedBootsAreNeverLimited()
             "restarts after finished boots ended the loop");
     require(machine.count("enter") == 13U, "the script did not run through");
     require(machine.count("began") == 12U, "a restart was not announced");
+    require(machine.count("loop-stopped") == 0U,
+            "a loop that never stopped the guest said it had");
 }
 
 void aFinishedBootResetsTheCountOfUnfinishedOnes()
@@ -718,6 +856,23 @@ void aBootThatCannotBeBuiltFailsTheLaunch()
             "a restarted boot that could not be built did not fail");
     require(restarted.count("enter") == 1U,
             "a restarted boot that failed to build ran");
+
+    /* A machine that knows why says so, on the first boot and on a restart. */
+    FakeMachine rootless;
+    rootless.script = {powersOff()};
+    rootless.failStart = 0;
+    rootless.startFailureResult = KERNARIUM_RUNTIME_RESULT_ANDROID_ROOT_IMAGE;
+    require(kernarium::restart::run(rootless, quickly) ==
+                KERNARIUM_RUNTIME_RESULT_ANDROID_ROOT_IMAGE,
+            "the first boot's cause was not the run's result");
+
+    FakeMachine full;
+    full.script = {restarts(), powersOff()};
+    full.failStart = 1;
+    full.startFailureResult = KERNARIUM_RUNTIME_RESULT_IMAGE_DATA_DISK_NO_SPACE;
+    require(kernarium::restart::run(full, quickly) ==
+                KERNARIUM_RUNTIME_RESULT_IMAGE_DATA_DISK_NO_SPACE,
+            "the restarted boot's cause was not the run's result");
 }
 
 void theBootedEventFollowsTheNewGuestsConsole()
@@ -767,6 +922,44 @@ void theBootedEventIsSentWithoutAnAnswerAfterTheBound()
     }
     require(machine.called("booted 1 unanswered"),
             "a console that never answers was not reported after the bound");
+}
+
+void aHeldRetryStartsItsOwnWatcherAndBootClock()
+{
+    using uml::emulator::early_restart_limit;
+    using uml::emulator::early_restart_window;
+    const Timing timing {.consolePoll = 1ms, .consoleBound = 30ms, .heldPoll = 1ms};
+    FakeMachine machine;
+    for (unsigned boot = 0; boot < early_restart_limit; ++boot)
+        machine.script.push_back(restarts("", 1s));
+    machine.script.push_back(powersOff());
+    machine.refusals = 1;
+    machine.answerFromPoll = 0;
+    machine.onCall = [&](FakeMachine& self, const std::string& call) {
+        if (call == "start 1")
+            self.runWaitsForBooted = self.count("start 1") == 2;
+        else if (call == "start 2")
+            self.runWaitsForBooted = false;
+        else if (call == "pause 500")
+            self.held.store(true);
+        else if (call == "wait-held") {
+            std::this_thread::sleep_for(timing.consoleBound * 4);
+            self.advanceClock(early_restart_window);
+            require(self.count("start 1") == 1 && self.count("booted") == 0,
+                "a refused attempt announced a boot during the hold");
+            self.held.store(false);
+        }
+    };
+
+    uml::testing::Watchdog watchdog{"the held restart retry", 30s};
+    require(kernarium::restart::run(machine, timing) ==
+                KERNARIUM_RUNTIME_RESULT_RESTART_LOOP,
+            "the hold counted toward the replacement's early-restart window");
+    require(machine.count("enter") == early_restart_limit + 1U,
+            "the restart guard let an extra guest enter");
+    require(machine.count("booted 1") == 1U &&
+                machine.called("booted 1 unanswered"),
+            "the replacement did not get exactly one booted event");
 }
 
 void noBootedEventIsSentWhenTheGuestEndsFirst()
@@ -914,6 +1107,10 @@ const uml::testing::NamedTest tests[] {
         theRestartCommandIsLoggedSanitized},
     {"a-refused-hand-back-is-retried",
         aRefusedHandBackIsRetriedThreeTimesFiveHundredMillisecondsApart},
+    {"a-hand-back-retry-reasserts-forward-eligibility",
+        aHandBackRetryReassertsForwardEligibility},
+    {"an-unconfirmed-wake-still-releases-the-lifecycle",
+        anUnconfirmedWakeStillReleasesTheLifecycle},
     {"the-first-boot-is-never-retried", theFirstBootIsNeverRetried},
     {"a-stop-at-any-step-of-a-restart",
         aStopThatArrivesAtAnyStepOfARestartEndsTheLaunchCleanly},
@@ -931,6 +1128,8 @@ const uml::testing::NamedTest tests[] {
         aHoldThatArrivesWhileTheFirstBootIsBuiltDoesNotKeepItBack},
     {"five-early-restarts-end-the-loop",
         fiveEarlyRestartsInARowEndTheLoopWithItsOwnResult},
+    {"a-stop-as-the-last-guests-services-end-is-the-users-not-the-loops",
+        aStopThatArrivesAsTheLastGuestsServicesEndIsTheUsersNotTheLoops},
     {"a-fifteen-second-boot-resets-the-count",
         aBootThatLastsFifteenSecondsResetsTheCount},
     {"an-android-guest-restarting-at-once-ends-at-five",
@@ -955,6 +1154,8 @@ const uml::testing::NamedTest tests[] {
         theFirstBootAsksNothingOfTheConsole},
     {"the-booted-event-after-the-bound",
         theBootedEventIsSentWithoutAnAnswerAfterTheBound},
+    {"a-held-retry-starts-its-own-watcher-and-boot-clock",
+        aHeldRetryStartsItsOwnWatcherAndBootClock},
     {"no-booted-event-when-the-guest-ends-first",
         noBootedEventIsSentWhenTheGuestEndsFirst},
     {"the-lifecycle-holds-the-next-boot",

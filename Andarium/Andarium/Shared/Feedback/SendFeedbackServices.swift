@@ -32,10 +32,10 @@ struct SendFeedbackServices {
     var files = SendFeedbackFileSystem()
     /// Where the installation method last chosen is kept: the application's defaults.
     var installPreference = SendFeedbackInstallPreference()
-    /// The virtual machine's display as it is now.
-    var captureScreen: @MainActor (AppModel) -> UIImage? = { $0.driver?.captureGuestDisplay() }
-    /// The PNG of a screenshot, made off the main thread before the sheet's folder is asked for its path.
-    var encodeScreenshot: @Sendable (UIImage) -> Data? = { $0.pngData() }
+    /// The install source this build states itself; nil where the person says how it was installed.
+    var installChannel: String? = SendFeedbackConfiguration.installChannel
+    /// The virtual machine's display as it is now, as the PNG file the runtime makes of it; nil when it is not available.
+    var captureScreen: @MainActor (AppModel) async -> Data? = { await $0.driver?.captureGuestDisplay() }
     /// Seconds the virtual machine has run.
     var runningSeconds: @MainActor (AppModel) -> Int? = { $0.driver?.runningSeconds() }
     /// The moment a file the sheet makes by itself is named for.
@@ -61,6 +61,16 @@ enum SendFeedbackConfiguration {
         guard let value = Bundle.main.object(forInfoDictionaryKey: key) as? String,
               SendFeedbackMail.isWellFormed(address: value) else { return nil }
         return value
+    }
+
+    /// The install source the build states, from its configuration: only the
+    /// AltStore configuration (`ALTSTORE`, `Config/AltStore.xcconfig`) has one.
+    static var installChannel: String? {
+        #if ALTSTORE
+        SendFeedbackInstallChannel.altStorePAL
+        #else
+        nil
+        #endif
     }
 }
 

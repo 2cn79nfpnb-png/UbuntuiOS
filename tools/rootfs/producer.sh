@@ -5,18 +5,25 @@
 # defines fail(), and usage() before it parses EROFS producer options. Every
 # helper variable is global, so internal ones carry a producer_ prefix.
 
-# producer_require_host MACHINE COMMAND...: require native Linux on MACHINE,
-# as uname -m names it, an ordinary user with passwordless sudo, and every
-# COMMAND.
+# producer_require_host [--unprivileged] MACHINE COMMAND...: require native
+# Linux on MACHINE, an ordinary user, and every COMMAND. Producers that
+# need to create root-owned files also require passwordless sudo.
 producer_require_host()
 {
+	producer_host_privileged=true
+	if [ "$1" = --unprivileged ]; then
+		producer_host_privileged=false
+		shift
+	fi
 	producer_machine=$1
 	shift
 	[ "$(uname -s)" = Linux ] || fail "the producer requires Linux"
 	[ "$(uname -m)" = "$producer_machine" ] || \
 		fail "the producer requires native $producer_machine"
 	[ "$(id -u)" -ne 0 ] || fail "run as an ordinary user; sudo is used narrowly"
-	sudo -n true 2>/dev/null || fail "passwordless sudo is required"
+	if "$producer_host_privileged"; then
+		sudo -n true 2>/dev/null || fail "passwordless sudo is required"
+	fi
 	for producer_command in "$@"; do
 		command -v "$producer_command" >/dev/null 2>&1 || \
 			fail "required command is unavailable: $producer_command"
@@ -118,15 +125,16 @@ producer_install_uml_va_driver()
 		fail "the Chromium configuration was not installed"
 }
 
-# producer_stage PARENT NAME: create $staging_dir, a directory this user owns
-# beside the output NAME in PARENT, so that the name a root-run tool writes
-# stays reserved and publication is a same-directory rename. Until
+# producer_stage PARENT NAME [--unprivileged]: create $staging_dir, a directory
+# this user owns beside the output NAME in PARENT, so that the name a root-run
+# tool writes stays reserved and publication is a same-directory rename. Until
 # producer_finish runs, any exit runs the command named by
 # $producer_exit_hook, when the caller set one, and removes the directory.
 # A producer may publish the directory itself, so it takes the mode mkdir
 # would give it rather than the owner-only mode of mktemp -d.
 producer_stage()
 {
+	producer_stage_mode=${3-}
 	staging_dir=$(mktemp -d "$1/.$2.partial.XXXXXX")
 	trap producer_cleanup EXIT
 	trap 'exit 1' HUP INT TERM
@@ -138,8 +146,26 @@ producer_cleanup()
 	if [ -n "${producer_exit_hook-}" ]; then
 		"$producer_exit_hook" || true
 	fi
+	producer_rollback
 	[ -n "$staging_dir" ] || return 0
-	sudo -n rm -rf -- "$staging_dir"
+	if [ "$producer_stage_mode" = --unprivileged ]; then
+		rm -rf -- "$staging_dir"
+	else
+		sudo -n rm -rf -- "$staging_dir"
+	fi
+}
+
+# producer_rollback: remove the outputs this run published and has not yet
+# finished with, so that an interrupted publication leaves no sidecar beside
+# a missing image.
+producer_rollback()
+{
+	while IFS= read -r producer_rolled; do
+		[ -z "$producer_rolled" ] || rm -f -- "$producer_rolled"
+	done <<EOF
+${producer_published-}
+EOF
+	producer_published=
 }
 
 # producer_publish STAGED FINAL: rename STAGED to the absent name FINAL. GNU
@@ -159,6 +185,7 @@ producer_finish()
 		rmdir -- "$staging_dir"
 	fi
 	staging_dir=
+	producer_published=
 	trap - EXIT HUP INT TERM
 }
 
@@ -229,16 +256,20 @@ producer_stage_erofs_output()
 }
 
 # producer_publish_erofs: checksum the staged image, which root's mkfs.erofs
-# wrote, and publish it before its package inventory, ELF inventory and
-# checksum.
+# wrote, and publish its package inventory, ELF inventory and checksum, then
+# the image. Nothing replaces an existing file, and a failure part way removes
+# what this run published, so the image's presence means every sidecar is there.
 producer_publish_erofs()
 {
 	sudo -n chown "$owner_uid:$owner_gid" "$staging"
 	producer_checksum=$(sha256sum "$staging" | awk '{print $1}')
 	printf '%s  %s\n' "$producer_checksum" "$output_name" > "$staging.sha256"
+	producer_published=
+	for producer_suffix in .packages.tsv .elf.tsv .sha256; do
+		producer_publish "$staging$producer_suffix" "$output$producer_suffix"
+		producer_published="${producer_published}$output$producer_suffix
+"
+	done
 	producer_publish "$staging" "$output"
-	producer_publish "$staging.packages.tsv" "$output.packages.tsv"
-	producer_publish "$staging.elf.tsv" "$output.elf.tsv"
-	producer_publish "$staging.sha256" "$output.sha256"
 	producer_finish
 }

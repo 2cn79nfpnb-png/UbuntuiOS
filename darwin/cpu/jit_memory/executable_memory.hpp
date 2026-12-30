@@ -12,18 +12,23 @@
  * executable-memory hooks.
  *
  * There are two routes to JIT memory. On macOS a mapping made for JIT is written
- * inside the calling thread's write window. On an iOS device a debugger
- * prepares one region for the process once, and the memory is written through
- * a second, writable mapping of the same pages (writable_alias) with no write
- * window. The process holds the region once in its memory footprint: the owner
- * gives the alias's page-table entries back after the preparation and for a
- * writer's completed pages (retire_written_pages).
+ * inside the calling thread's write window. On the region route one region is
+ * prepared for the process once (by a debugger on an iOS device; by the process
+ * itself in a macOS x86-64 build that takes the device's route), and
+ * the memory is written through a second, writable mapping of the same pages
+ * (writable_alias) with no write window. The process holds the region once in
+ * its memory footprint: the owner gives the alias's page-table entries back
+ * after the preparation and for a writer's completed pages
+ * (retire_written_pages).
  */
 namespace uml::cpu::jit_memory {
 
 /* The host page on every Apple arm64 product, and the granule the owner serves
  * on an iOS device. */
 inline constexpr std::size_t host_page_bytes = 16U * 1024U;
+
+/* An iOS debugger prepared a 401 MiB region and failed at 457 MiB. */
+inline constexpr std::size_t maximum_executable_region_bytes = 400 * 1024 * 1024;
 
 /* Whether this process can run JIT code. On macOS: a publication route exists
  * and a JIT mapping succeeds; the answer is probed once per process, and a
@@ -66,7 +71,8 @@ void set_writable(bool writable);
 [[nodiscard]] void *writable_alias(void *executable) noexcept;
 
 /* Makes size bytes of instructions written at code visible to instruction
- * fetch. Call it after closing the write window.
+ * fetch. Call it once they are written, with the write window open or closed:
+ * the publication is the same either way, and a region has no window.
  */
 void invalidate_instruction_cache(void *code, std::size_t size);
 
@@ -105,10 +111,11 @@ enum class RegionStatus : std::uint8_t {
 	 * it and code written through the alias ran from the executable mapping.
 	 * It stays so for the life of the process. */
 	ready,
-	/* This product has no such route: macOS or the Simulator. */
+	/* This build has no region route: the Simulator, or a macOS build that
+	 * keeps its write window. */
 	unsupported,
-	/* No debugger is attached to the process (P_TRACED is clear), so no
-	 * request is made. */
+	/* No debugger is attached, or it left without preparing usable pages.
+	 * Preparation can be retried. */
 	no_debugger,
 	/* The region could not be mapped, the debugger did not bless it in time,
 	 * the pages could not be wired, or code did not run from them. */
@@ -118,8 +125,15 @@ enum class RegionStatus : std::uint8_t {
 	smaller,
 };
 
-/* Whether this build has the route (RegionStatus::unsupported otherwise). */
+/* Whether this build has the region route (RegionStatus::unsupported
+ * otherwise): an iOS device's, or a macOS x86-64 build's that prepares the
+ * region without a debugger (self_prepared_route). */
 [[nodiscard]] bool debugger_route() noexcept;
+
+/* Whether the region route needs no debugger: a macOS x86-64 build that takes
+ * it makes its own pages executable. Its JIT is available before a region
+ * exists, and the run that sets its budget prepares it. */
+[[nodiscard]] bool self_prepared_route() noexcept;
 
 /* Whether a debugger is attached to this process (P_TRACED). */
 [[nodiscard]] bool debugger_attached() noexcept;

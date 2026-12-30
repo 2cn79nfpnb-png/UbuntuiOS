@@ -27,7 +27,8 @@ public struct SessionRecord: Equatable, Sendable {
     public var running: Bool
     /// The runtime's word for the end: running, powered-off, restarted,
     /// stopped, failed, guest-panic, kernel-abort, kernel-exit,
-    /// hibernation-restore-failed, process-exit or host-fault.
+    /// hibernation-restore-failed, process-exit, host-fault or restart-loop
+    /// (the guest kept restarting until the runtime stopped it).
     public var end: String
     public var status: Int
     public var processID: Int
@@ -87,23 +88,27 @@ public struct SessionRecord: Equatable, Sendable {
     /// on; nil in an earlier layout, when the slot is blank (no camera presented
     /// and no failure) or when it is of a version this reader does not know.
     public var camera: CameraRecord?
+    /// Where the host's graphics side kept the guest waiting, from layout 9
+    /// on; nil in an earlier layout.
+    public var graphics: GraphicsWaitRecord?
 
     /// The layouts this reader knows: 1 to 3 keep the session's state right
     /// after the memory slot, 4 puts the stall slot between them, 5 the
     /// network slot after the stall slot, 6 the figures of the run in each
     /// history row of an 8 KiB memory slot, 7 the storage slot after the
-    /// network slot and 8 the camera slot after the storage slot. The rows are
-    /// for the person reading the bug report; this reader takes none of them.
+    /// network slot, 8 the camera slot after the storage slot and 9 the
+    /// graphics slot after the camera slot. The rows are for the person reading
+    /// the bug report; this reader takes none of them.
     static let layouts = [
         "uml-session 1", "uml-session 2", "uml-session 3", "uml-session 4", "uml-session 5", "uml-session 6",
-        "uml-session 7", "uml-session 8",
+        "uml-session 7", "uml-session 8", "uml-session 9",
     ]
 
-    /// The read cap, 20 KiB: the runtime writes at most 19200 bytes
+    /// The read cap, 40 KiB: the runtime writes at most 35584 bytes
     /// (`session_record_max_bytes`), so a file longer than the cap is not one
     /// it wrote, and is neither read nor copied beyond it. The gap is slack for
     /// a later layout, not a limit the runtime reaches.
-    public static let maximumBytes = 20 << 10
+    public static let maximumBytes = 40 << 10
 
     /// The output's own text: the runtime pads the state's area with newlines to
     /// its full size, so the output ends with one newline, as the guest's
@@ -117,9 +122,10 @@ public struct SessionRecord: Equatable, Sendable {
 
     /// Reads a record's text; nil when it is not one.
     public init?(text: String) {
-        let parts = text.components(separatedBy: "\nkernel-output\n")
+        let marker = text.range(of: "\nkernel-output\n")
+        let header = text[..<(marker?.lowerBound ?? text.endIndex)]
         var fields: [String: String] = [:]
-        let lines = parts[0].split(separator: "\n", omittingEmptySubsequences: true)
+        let lines = header.split(separator: "\n", omittingEmptySubsequences: true)
             .filter { !$0.allSatisfy { $0 == " " } }
         guard let format = lines.first, Self.layouts.contains(String(format))
         else { return nil }
@@ -127,7 +133,9 @@ public struct SessionRecord: Equatable, Sendable {
             guard let space = line.firstIndex(of: " ") else { continue }
             fields[String(line[..<space])] = String(line[line.index(after: space)...])
         }
-        guard let state = fields["state"], let end = fields["end"] else { return nil }
+        guard let state = fields["state"], state == "running" || state == "ended",
+            let end = fields["end"]
+        else { return nil }
         running = state == "running"
         self.end = end
         status = fields["status"].flatMap { Int($0) } ?? 0
@@ -135,7 +143,7 @@ public struct SessionRecord: Equatable, Sendable {
         started = fields["started"].flatMap { TimeInterval($0) }.map { Date(timeIntervalSince1970: $0) }
         ended = fields["ended"].flatMap { TimeInterval($0) }.map { Date(timeIntervalSince1970: $0) }
         message = fields["message"]
-        kernelOutput = parts.count > 1 ? Self.withoutPadding(parts[1]) : nil
+        kernelOutput = marker.map { Self.withoutPadding(String(text[$0.upperBound...])) }
         memory = fields["memory"].flatMap(Self.memory(from:))
         bootFinished = fields["boot"].flatMap { ["completed": true, "unfinished": false][$0] }
         bootProgress = fields["boot"].flatMap(BootProgress.init(rawValue:))
@@ -143,15 +151,14 @@ public struct SessionRecord: Equatable, Sendable {
         restarts = fields["restarts"].flatMap { Int($0) }
         terms = fields["terms"]
         peakTerms = fields["peak-terms"]
-        let hasStalls = ["uml-session 4", "uml-session 5", "uml-session 6", "uml-session 7", "uml-session 8"]
-            .contains(String(format))
-        stalls = hasStalls ? StallRecord(text: parts[0]) : nil
-        let hasNetwork = ["uml-session 5", "uml-session 6", "uml-session 7", "uml-session 8"]
-            .contains(String(format))
-        network = hasNetwork ? NetworkRecord(text: parts[0]) : nil
-        storage = ["uml-session 7", "uml-session 8"].contains(String(format))
-            ? StorageRecord(text: parts[0]) : nil
-        camera = format == "uml-session 8" ? CameraRecord(text: parts[0]) : nil
+        // Each slot is in every layout from the one that brought it on.
+        let layout = Self.layouts.firstIndex(of: String(format)).map { $0 + 1 } ?? 0
+        let slots = String(header)
+        stalls = layout >= 4 ? StallRecord(text: slots) : nil
+        network = layout >= 5 ? NetworkRecord(text: slots) : nil
+        storage = layout >= 7 ? StorageRecord(text: slots) : nil
+        camera = layout >= 8 ? CameraRecord(text: slots) : nil
+        graphics = layout >= 9 ? GraphicsWaitRecord(text: slots) : nil
     }
 
     /// "at T footprint F peak P [available A]".
@@ -173,10 +180,39 @@ public struct SessionRecord: Equatable, Sendable {
     /// The record at `url`, or nil when there is none, it is longer than
     /// `maximumBytes` or it is not a record.
     public static func read(at url: URL) -> SessionRecord? {
-        guard let data = BoundedFile.read(url, limit: maximumBytes), data.count <= maximumBytes,
-            let text = String(data: data, encoding: .utf8)
-        else { return nil }
-        return SessionRecord(text: text)
+        readResult(at: url).record
+    }
+
+    public enum ReadResult: Equatable, Sendable {
+        case missing
+        case unknown
+        case unparseable
+        case present(SessionRecord)
+
+        public var record: SessionRecord? {
+            if case let .present(record) = self { return record }
+            return nil
+        }
+    }
+
+    public static func readResult(at url: URL) -> ReadResult {
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            let error = errno
+            return error == ENOENT ? .missing : .unknown
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        let data: Data
+        do {
+            data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
+        } catch {
+            return .unknown
+        }
+        guard data.count <= maximumBytes, let text = String(data: data, encoding: .utf8),
+            let record = SessionRecord(text: text)
+        else { return .unparseable }
+        return .present(record)
     }
 
     /// Whether the session ended on its own terms: Android's power-off or
@@ -238,8 +274,12 @@ public struct SessionRecord: Equatable, Sendable {
 
     /// What Home says at the next launch, or nil for an orderly end. A record
     /// still running whose process ended out of the foreground is iOS
-    /// closing a paused guest, which the pause marker reports instead.
-    public func notice(endedOutOfForeground: Bool) -> SessionEndNotice? {
+    /// closing a paused guest, which the pause marker reports instead. A
+    /// record still running that the start's record (`start`, the one of this
+    /// session) says an uncaught exception ended is Andarium's own crash, not
+    /// iOS ending the process: it says so, wherever the process was.
+    public func notice(endedOutOfForeground: Bool, start: StartRecord? = nil) -> SessionEndNotice? {
+        if running, let start, start.belongs(to: self), start.exception != nil { return Self.crashNotice }
         if orderly || (running && endedOutOfForeground) { return nil }
         switch end {
         case "guest-panic":
@@ -280,13 +320,7 @@ public struct SessionRecord: Equatable, Sendable {
                     localized: "Android’s memory could not be restored, so it starts again from boot.", bundle: .module,
                     comment: "Home's card after a start that could not bring back the memory Android saved when it was paused."))
         case "host-fault", "process-exit":
-            return SessionEndNotice(
-                title: String(
-                    localized: "Andarium crashed", bundle: .module,
-                    comment: "Title of Home's card after Andarium itself crashed while Android was running."),
-                text: String(
-                    localized: "Andarium stopped on an error of its own while Android was running.", bundle: .module,
-                    comment: "Home's card after Andarium itself crashed while Android was running."))
+            return Self.crashNotice
         case "running" where nearMemoryLimit:
             return SessionEndNotice(
                 title: String(
@@ -316,14 +350,37 @@ public struct SessionRecord: Equatable, Sendable {
     }
 }
 
+extension SessionRecord {
+    /// Home's card after Andarium itself crashed while Android was running.
+    fileprivate static var crashNotice: SessionEndNotice {
+        SessionEndNotice(
+            title: String(
+                localized: "Andarium crashed", bundle: .module,
+                comment: "Title of Home's card after Andarium itself crashed while Android was running."),
+            text: String(
+                localized: "Andarium stopped on an error of its own while Android was running.", bundle: .module,
+                comment: "Home's card after Andarium itself crashed while Android was running."),
+            textAskingForFeedback: String(
+                localized:
+                    "Andarium stopped on an error of its own while Android was running. Sending feedback helps fix it.",
+                bundle: .module,
+                comment: "Home's card after Andarium itself crashed while Android was running, above its Send feedback button."))
+    }
+}
+
 /// Home's card after a session that ended badly.
 public struct SessionEndNotice: Equatable, Sendable {
     public var title: String
     public var text: String
+    /// The words where feedback helps and the application can send it: the
+    /// card then shows them with a Send feedback button. Nil where it asks
+    /// for none.
+    public var textAskingForFeedback: String?
 
-    public init(title: String, text: String) {
+    public init(title: String, text: String, textAskingForFeedback: String? = nil) {
         self.title = title
         self.text = text
+        self.textAskingForFeedback = textAskingForFeedback
     }
 }
 
@@ -366,7 +423,9 @@ public enum PreviousSession {
     {
         let current = diagnostics.appendingPathComponent(BugReportAttachments.sessionRecord)
         guard let record = SessionRecord.read(at: current) else { return nil }
-        return (record, record.notice(endedOutOfForeground: endedOutOfForeground).map { .sessionEnded($0) })
+        let start = StartRecord.read(at: diagnostics.appendingPathComponent(BugReportAttachments.startRecord))
+        let notice = record.notice(endedOutOfForeground: endedOutOfForeground, start: start)
+        return (record, notice.map { .sessionEnded($0) })
     }
 
     /// Keeps the record `read` returned as `previous-session.txt` for the bug
@@ -483,6 +542,8 @@ public final class RunRecord: @unchecked Sendable {
         /// The record could be neither moved nor emptied; it is not read, and
         /// a run that begins with it in place takes no root decision from a record.
         case stays
+        /// The lookup failed before the presence of a record could be established.
+        case unknown(errno: Int32)
     }
 
     private let directory: URL
@@ -509,8 +570,10 @@ public final class RunRecord: @unchecked Sendable {
         let current = directory.appendingPathComponent(BugReportAttachments.sessionRecord)
         let kept = directory.appendingPathComponent(BugReportAttachments.earlierRunRecord)
         let outcome: Retirement
-        if !manager.fileExists(atPath: current.path) {
-            outcome = .nothing
+        var details = stat()
+        if lstat(current.path, &details) != 0 {
+            let error = errno
+            outcome = error == ENOENT ? .nothing : .unknown(errno: error)
         } else {
             try? manager.removeItem(at: kept)
             if (try? manager.moveItem(at: current, to: kept)) != nil {
@@ -522,8 +585,13 @@ public final class RunRecord: @unchecked Sendable {
             }
         }
         lock.withLock {
-            staysInPlace = outcome == .stays
-            if outcome == .moved { movedOne = true }
+            switch outcome {
+            case .stays, .unknown: staysInPlace = true
+            case .nothing, .emptied: staysInPlace = false
+            case .moved:
+                staysInPlace = false
+                movedOne = true
+            }
         }
         return outcome
     }

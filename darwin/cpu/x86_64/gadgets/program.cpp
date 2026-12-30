@@ -511,6 +511,7 @@ template<bool WatchFloating, bool Checked = false>
 		.tlb_entries = tlb,
 		.program_begin = program.address(),
 		.program_end = program.address() + program.byte_count(),
+		.compat32 = program.execution_mode() == ExecutionMode::compat32,
 		.instruction_limit = std::min<std::size_t>(limit, 4096),
 		.target_links = executor.target_links(program.execution_mode()),
 		.execution_context = executor.execution_context(),
@@ -535,7 +536,7 @@ template<bool WatchFloating, bool Checked = false>
 	cpu.rflags &= ~rflags_resume;
 	cpu.exception_checks =
 		Checked ? checked_run_checks(cpu) : gadget_checks(cpu);
-	executor.enter_engine();
+	executor.enter_engine(&context, &cpu);
 	clear_host_floating_exceptions();
 	auto result = uml_x86_64_gadget_enter(
 		native_stream.data(), &cpu, &context);
@@ -632,6 +633,14 @@ template<bool WatchFloating, bool Checked = false>
 	};
 }
 
+/* A program is the one for this state: built for its mode, and, in a 32-bit
+ * program, for flat segments, whose accesses it gives no base and no limit. */
+[[nodiscard]] bool runs_program(const Program &program, const CpuState &cpu) noexcept
+{
+	return cpu.execution_mode == program.execution_mode() &&
+		(cpu.execution_mode != ExecutionMode::compat32 || cpu.flat_segments);
+}
+
 } // namespace
 
 ExecuteResult execute(const Program &program, CpuState &cpu,
@@ -655,8 +664,7 @@ ExecuteResult execute(const Program &program, CpuState &cpu,
 	std::size_t instruction_budget,
 	const ::uml::cpu::InterruptToken &interrupt, bool single_step) noexcept
 {
-	if (program.native_stream().empty() ||
-		cpu.execution_mode != program.execution_mode() ||
+	if (program.native_stream().empty() || !runs_program(program, cpu) ||
 		cpu.rip != program.address()) {
 		trace_fatal("precondition", program, cpu, instruction_budget);
 		return {::uml::cpu::EngineEvent::fatal, 0, {}, false, false};
@@ -1078,8 +1086,7 @@ ExecuteResult execute_checked(const Program &program, CpuState &cpu,
 	const ::uml::cpu::InterruptToken &interrupt, bool single_step,
 	unsigned checked) noexcept
 {
-	if (program.native_stream().empty() ||
-		cpu.execution_mode != program.execution_mode() ||
+	if (program.native_stream().empty() || !runs_program(program, cpu) ||
 		cpu.rip != program.address()) {
 		trace_fatal("checked-precondition", program, cpu,
 			instruction_budget);

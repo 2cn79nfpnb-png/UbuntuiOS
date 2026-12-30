@@ -10,28 +10,78 @@ import UniformTypeIdentifiers
 /// browse the guest's files (the first sections, where the side keys' tip
 /// points), watch the stats, set how far the closed side keys fade when left
 /// alone, connect a computer with adb, make a bug report,
-/// turn Android's screen reader (TalkBack) on and off and, last, choose what
-/// Android does when they leave (its own Background section). An operation on
+/// turn Android's screen reader on and off and, last, choose what
+/// Android does when they leave (its own Background section). In Recovery it
+/// offers its own controls and log, the stats and adb. An operation on
 /// the guest dismisses Settings and shows the full-screen progress, and then how
-/// it ended.
+/// it ended. It opens at half height, or at the full height. While VoiceOver
+/// runs it has the full height alone, and the screen reader's switch follows
+/// the first sections.
 struct SessionSettingsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
     /// The command whose copy button was pressed last, until its feedback ends.
-    @State private var copied: String?
+    @State private var copied: CopiedCommand?
     @State private var copyReset: Task<Void, Never>?
+    private enum RecoveryAction: String, Equatable {
+        case rebootSystem = "reboot"
+        case rebootRecovery = "reboot-recovery"
+        case powerOff = "power-off"
+        case forceStop = "force-stop"
+
+        var dialogTitle: String {
+            switch self {
+            case .rebootSystem: String(localized: "Reboot to Android?")
+            case .rebootRecovery: String(localized: "Reboot to Recovery?")
+            case .powerOff: String(localized: "Power off Recovery?")
+            case .forceStop: String(localized: "Force stop Recovery?")
+            }
+        }
+
+        var buttonTitle: String {
+            switch self {
+            case .rebootSystem: String(localized: "Reboot to Android")
+            case .rebootRecovery: String(localized: "Reboot to Recovery")
+            case .powerOff: String(localized: "Power off")
+            case .forceStop: String(localized: "Force stop")
+            }
+        }
+
+        var role: ButtonRole? {
+            self == .forceStop ? .destructive : nil
+        }
+
+        var message: String {
+            switch self {
+            case .rebootSystem, .rebootRecovery, .powerOff:
+                String(localized: "An update in progress will be interrupted.")
+            case .forceStop:
+                String(localized: "An update in progress will be interrupted. To start the virtual machine again, close Andarium in the App Switcher and open it again.")
+            }
+        }
+    }
+
     @State private var confirmingStop = false
+    @State private var confirmingRecoveryAction: RecoveryAction?
     @State private var filesBarInset: CGFloat = 0
     @State private var filesBarHeight: CGFloat = 0
     @State private var detent: PresentationDetent
+    /// VoiceOver runs: the full height alone, and nothing behind the sheet
+    /// takes a touch.
+    private let voiceOver: Bool
     /// The Old app compatibility page is pushed.
     @State private var oldAppsOpen = false
     /// The Add to Home Screen page is pushed.
     @State private var addToHomeOpen = false
+    /// The Port forwarding page is pushed.
+    @State private var portForwardingOpen = false
+    /// VoiceOver's focus on the ADB over network switch, taken there when the alert's button asked for it.
+    @AccessibilityFocusState private var adbSwitchFocused: Bool
 
-    init(large: Bool) {
-        _detent = State(initialValue: large ? .large : .medium)
+    init(large: Bool, voiceOver: Bool = false) {
+        self.voiceOver = voiceOver
+        _detent = State(initialValue: large || voiceOver ? .large : .medium)
     }
 
     var body: some View {
@@ -40,30 +90,60 @@ struct SessionSettingsSheet: View {
             ScrollViewReader { proxy in
                 List {
                     if offersInstall { apps }
+                    if offersRecoveryActions { recoveryControls }
                     if normalSession, model.capabilities.guestFiles, model.fileBrowser != nil { files }
+                    // While VoiceOver runs, the screen reader's switch is a few flicks into Settings.
+                    if voiceOver { screenReader(session) }
                     if model.capabilities.statistics { stats(session) }
                     sideKeys
                     // The thermal session runs in a normal run; Recovery has no HAL.
                     if normalSession { PerformanceSection() }
                     if model.host.supportsPointer { pointer }
                     if let probe = model.inputProbe { inputProbe(probe) }
-                    if normalSession, model.capabilities.adbOverNetwork || model.capabilities.textMessages {
+                    if normalSession,
+                        model.capabilities.adbOverNetwork || model.capabilities.textMessages
+                            || model.offersPortForwarding
+                    {
                         developer(session)
+                    } else if recoverySession, model.capabilities.adbOverNetwork {
+                        adbOverNetwork(session)
                     }
                     if normalSession, model.capabilities.bugReport { diagnostics }
-                    if normalSession, model.capabilities.screenReader { accessibility(session) }
+                    if offersRecoveryLog { recoveryDiagnostics }
+                    if !voiceOver { screenReader(session) }
+                    #if !NO_BACKGROUND_MODES
                     background
+                    #endif
                 }
                 .task {
-                    guard let target = model.sessionPreset.settingsScroll else { return }
+                    let asked = model.settingsScrollRequest
+                    guard let target = asked ?? model.sessionPreset.settingsScroll else { return }
+                    model.settingsScrollRequest = nil
                     try? await Task.sleep(for: .milliseconds(500))
                     proxy.scrollTo(target, anchor: .top)
+                    // The ADB over network alert's button brought the person here: VoiceOver goes to the switch.
+                    guard asked == "developer" else { return }
+                    // The focus can move only to a row VoiceOver has been told of.
+                    try? await Task.sleep(for: .milliseconds(300))
+                    adbSwitchFocused = true
                 }
                 .task {
                     // A launch argument of the preview opens the page directly.
                     guard model.sessionPreset.oldAppsPage else { return }
                     try? await Task.sleep(for: .milliseconds(400))
                     oldAppsOpen = true
+                }
+                .task {
+                    guard model.sessionPreset.portForwardPage, model.offersPortForwarding else { return }
+                    try? await Task.sleep(for: .milliseconds(400))
+                    portForwardingOpen = true
+                }
+                .task {
+                    // The preview shows a Recovery control's confirmation as a tap would.
+                    guard let action = model.sessionPreset.recoveryConfirm.flatMap(RecoveryAction.init(rawValue:))
+                    else { return }
+                    try? await Task.sleep(for: .milliseconds(700))
+                    confirmingRecoveryAction = action
                 }
                 .task {
                     guard model.sessionPreset.addToHomePage, model.hostOffersAddToHomeScreen else { return }
@@ -86,6 +166,7 @@ struct SessionSettingsSheet: View {
                 }
             }
             .navigationDestination(isPresented: $oldAppsOpen) { OldAppsPage() }
+            .navigationDestination(isPresented: $portForwardingOpen) { PortForwardingPage() }
             .navigationDestination(isPresented: $addToHomeOpen) {
                 AddToHomeScreenPage(query: model.sessionPreset.addToHomeQuery ?? "")
             }
@@ -122,13 +203,37 @@ struct SessionSettingsSheet: View {
         .readFilesBarHeight(into: $filesBarHeight)
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { filesBarInset = $0 }
         .animation(.snappy, value: model.fileBrowser?.browsing)
-        .interactiveDismissDisabled(model.fileBrowser?.running == true)
+        // A running transfer would end with the sheet, and so would a forward's
+        // draft that is not applied.
+        .interactiveDismissDisabled(model.fileBrowser?.running == true || model.session.portForwarding.draftPending)
         .confirmationDialog("Stop the transfer?", isPresented: $confirmingStop, titleVisibility: .visible) {
             Button("Stop and Close", role: .destructive) {
                 model.fileBrowser?.closeTransfer()
                 dismiss()
             }
             Button("Keep Going", role: .cancel) {}
+        }
+        // An alert, as the one that stops the virtual machine (`BootView`): on iPhone and iPad a
+        // confirmation dialog is a popover that shows no Cancel.
+        .alert(
+            confirmingRecoveryAction?.dialogTitle ?? "",
+            isPresented: Binding(
+                get: { confirmingRecoveryAction != nil },
+                set: { if !$0 { confirmingRecoveryAction = nil } }),
+            presenting: confirmingRecoveryAction
+        ) { action in
+            Button(action.buttonTitle, role: action.role) {
+                dismiss()
+                switch action {
+                case .rebootSystem: model.rebootRecovery(to: .system)
+                case .rebootRecovery: model.rebootRecovery(to: .recovery)
+                case .powerOff: model.powerOffRecovery()
+                case .forceStop: model.forceStopRecovery()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { action in
+            Text(action.message)
         }
         // A browser wants the room.
         .onChange(of: model.fileBrowser?.browsing) { _, browsing in
@@ -139,9 +244,15 @@ struct SessionSettingsSheet: View {
             model.fileBrowser?.sheetClosed()
             model.documentPickerProblem = nil
         }
-        .presentationDetents([.medium, .large], selection: $detent)
+        .presentationDetents(voiceOver ? [.large] : [.medium, .large], selection: $detent)
+        .presentationSizing(SettingsSizing(page: voiceOver))
         .presentationBackground(Color(.systemGroupedBackground))
-        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        .presentationBackgroundInteraction(voiceOver ? .disabled : .enabled(upThrough: .medium))
+        // VoiceOver turned on with the sheet up. It stays at the full height
+        // when VoiceOver turns off again, until it is dragged down.
+        .onChange(of: voiceOver) { _, on in
+            if on { detent = .large }
+        }
         // The picker takes a copy of the file (`CopyDocumentPicker`).
         .documentCopyPicker(isPresented: $importing, types: InstallRefusal.pickerTypes) { result in
             switch result {
@@ -169,9 +280,13 @@ struct SessionSettingsSheet: View {
         }
     }
 
-    /// Recovery runs no adb: its operations are for a normal session.
     private var normalSession: Bool {
         if case .running(.normal) = model.phase { return true }
+        return false
+    }
+
+    private var recoverySession: Bool {
+        if case .running(.recovery) = model.phase { return true }
         return false
     }
 
@@ -182,6 +297,17 @@ struct SessionSettingsSheet: View {
         return model.capabilities.offersApkInstall(in: mode)
     }
 
+    private var offersRecoveryActions: Bool {
+        guard case .running(let mode) = model.phase else { return false }
+        return model.capabilities.offersRecoveryActions(in: mode)
+    }
+
+    private var offersRecoveryLog: Bool {
+        guard case .running(let mode) = model.phase else { return false }
+        return model.capabilities.offersRecoveryLog(in: mode)
+    }
+
+    #if !NO_BACKGROUND_MODES
     // MARK: Background
 
     /// Home's "When you leave", the same row with the same choices and notes,
@@ -195,21 +321,28 @@ struct SessionSettingsSheet: View {
             Section {
                 BackgroundModeRow(inForce: inForce, padded: false, identifier: "settings-background-menu")
             } header: {
-                Text(BackgroundWords.sectionTitle)
+                BackgroundWords.sectionTitle
             } footer: {
                 Text(BackgroundWords.note(inForce))
             }
             .id("background")
         }
     }
+    #endif
 
     // MARK: Accessibility
 
-    /// TalkBack, Android's screen reader, and Android's own Accessibility
-    /// page. The switch follows what Android reports, read while Settings is
-    /// open (`AppModel.watchSettings`), and the line under it says every state
-    /// the switch cannot: not read yet, no answer, no screen reader in the
-    /// image, a change under way or failed, a transfer that holds the channel.
+    @ViewBuilder
+    private func screenReader(_ session: SessionState) -> some View {
+        if normalSession, model.capabilities.screenReader { accessibility(session) }
+    }
+
+    /// Android's screen reader, TalkBack or another, and Android's own
+    /// Accessibility page. The switch follows what Android reports, read while
+    /// Settings is open (`AppModel.watchSettings`), and the line under it says
+    /// every state the switch cannot: not read yet, no answer, no screen reader
+    /// in the image, one that only Android's page can turn off, a change under
+    /// way or failed, a transfer that holds the channel.
     private func accessibility(_ session: SessionState) -> some View {
         let reader = session.reader
         let row = model.screenReaderRow
@@ -219,14 +352,14 @@ struct SessionSettingsSheet: View {
                 HStack(spacing: 12) {
                     IconTile(symbol: "accessibility", color: unavailable ? .gray : .accentColor)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(ScreenReaderWords.name)
+                        Text(ScreenReaderWords.title)
                         if let line = row.line {
                             Text(line)
                                 .font(.footnote)
                                 .foregroundStyle(row.isFailure ? Color.red : Color.secondary)
                         }
                         if case .failed(_, let reason) = row {
-                            Text(reason)
+                            Text(reason.keepingTogether)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
@@ -305,6 +438,65 @@ struct SessionSettingsSheet: View {
         .id("diagnostics")
     }
 
+    // MARK: Recovery
+
+    /// The two ways to restart, and under them, in a group of their own, the two ways to stop. Every row
+    /// opens a confirmation, and says so with its ellipsis. One colour for the icons; Force stop alone is red.
+    @ViewBuilder
+    private var recoveryControls: some View {
+        Section("Recovery") {
+            recoveryRow(
+                .rebootSystem, Text("Reboot to Android\u{2026}"), symbol: "arrow.clockwise",
+                identifier: "settings-recovery-reboot-system")
+            recoveryRow(
+                .rebootRecovery, Text("Reboot to Recovery\u{2026}"), symbol: "arrow.counterclockwise",
+                identifier: "settings-recovery-reboot-recovery")
+        }
+        .id("recovery")
+        Section {
+            recoveryRow(
+                .powerOff, Text("Power off\u{2026}"), symbol: "power", identifier: "settings-recovery-power-off")
+            recoveryRow(
+                .forceStop, Text("Force stop\u{2026}"), symbol: "xmark.octagon.fill",
+                identifier: "settings-recovery-force-stop")
+        }
+    }
+
+    private func recoveryRow(
+        _ action: RecoveryAction, _ title: Text, symbol: String, identifier: String
+    ) -> some View {
+        let destructive = action == .forceStop
+        return Button(role: action.role) {
+            confirmingRecoveryAction = action
+        } label: {
+            HStack(spacing: 12) {
+                IconTile(symbol: symbol, color: destructive ? .red : .accentColor)
+                title
+                    .foregroundStyle(destructive ? Color.red : Color.accentColor)
+                Spacer()
+            }
+        }
+        .accessibilityIdentifier(identifier)
+    }
+
+    private var recoveryDiagnostics: some View {
+        Section("Diagnostics") {
+            Button {
+                dismiss()
+                model.saveRecoveryLog()
+            } label: {
+                HStack(spacing: 12) {
+                    IconTile(symbol: "doc.text.magnifyingglass")
+                    Text("Save recovery log\u{2026}")
+                        .foregroundStyle(Color.accentColor)
+                    Spacer()
+                }
+            }
+            .accessibilityIdentifier("settings-save-recovery-log")
+        }
+        .id("diagnostics")
+    }
+
     // MARK: Apps
 
     private var apps: some View {
@@ -339,14 +531,15 @@ struct SessionSettingsSheet: View {
     // MARK: Developer
 
     /// ADB over network with its footer, and, as a group of its own under that
-    /// footer, the entrance to the text message bar, so the footer describes
-    /// the toggle alone.
+    /// footer, the entrances to port forwarding and the text message bar, so
+    /// the footer describes the toggle alone.
     @ViewBuilder
     private func developer(_ session: SessionState) -> some View {
         if model.capabilities.adbOverNetwork { adbOverNetwork(session) }
-        if model.offersTextMessage {
+        if model.offersPortForwarding || model.offersTextMessage {
             Section {
-                textMessageRow
+                if model.offersPortForwarding { PortForwardingRow { portForwardingOpen = true } }
+                if model.offersTextMessage { textMessageRow }
             } header: {
                 // The group stands alone only where there is no ADB section above it.
                 if !model.capabilities.adbOverNetwork { Text("Developer") }
@@ -364,11 +557,42 @@ struct SessionSettingsSheet: View {
                 }
             }
             .disabled(!session.adb && !model.adbOverNetworkAvailable)
+            .accessibilityFocused($adbSwitchFocused)
+            // Recovery has no boot of Android for the choice to act at.
+            if !recoverySession {
+                Toggle(isOn: Binding(get: { model.keepsAdbOverNetwork }, set: { model.setKeepAdbOverNetwork($0) })) {
+                    Text(
+                        "Start with Android",
+                        comment: "The switch under ADB over network: turn ADB over network on each time Android starts."
+                    )
+                }
+                // With USB debugging off it could only be cleared again.
+                .disabled(!model.keepsAdbOverNetwork && !model.adbOverNetworkAvailable)
+            }
+            if recoverySession {
+                Picker("Access", selection: Binding(
+                    get: { session.recoveryAdbScope },
+                    set: { model.setRecoveryAdbScope($0) })) {
+                    Text("USB and this device").tag(AdbBindScope.loopbackOnly)
+                    Text("Local network").tag(AdbBindScope.allInterfaces)
+                }
+                .accessibilityIdentifier("settings-recovery-adb-scope")
+                recoveryAdbWho(session.recoveryAdbScope)
+            }
             if session.adb {
-                if let address = session.adbAddress {
-                    connectCommand(
-                        "adb connect \(address):\(AdbNetworkBridge.defaultPort)",
-                        heading: "On a computer on the same network, run:")
+                // One heading for each place a command is run, and the commands for it.
+                let port = AdbNetworkBridge.defaultPort
+                if recoverySession, session.recoveryAdbScope == .loopbackOnly {
+                    connectCommands(
+                        [
+                            ConnectCommand(verb: "iproxy", target: "\(port) \(port)"),
+                            ConnectCommand(verb: "adb connect", target: "127.0.0.1:\(port)"),
+                        ],
+                        place: "usb", heading: "Over USB from a computer, run:")
+                } else if let address = session.adbAddress {
+                    connectCommands(
+                        [ConnectCommand(verb: "adb connect", target: "\(address):\(port)")],
+                        place: "network", heading: "On a computer on the same network, run:")
                 } else {
                     Text("Only apps on this device can connect until this device joins Wi-Fi.")
                         .font(.subheadline)
@@ -376,24 +600,67 @@ struct SessionSettingsSheet: View {
                         .padding(.vertical, 4)
                 }
                 // The listener is open to the device's own apps with or without Wi-Fi.
-                connectCommand(
-                    "adb connect 127.0.0.1:\(AdbNetworkBridge.defaultPort)",
-                    heading: "In an app on this device, run:")
+                connectCommands(
+                    [ConnectCommand(verb: "adb connect", target: "127.0.0.1:\(port)")],
+                    place: "device", heading: "In an app on this device, run:")
             }
         } header: {
             Text("Developer")
         } footer: {
             if let problem = session.adbProblem {
                 Text(problem).foregroundStyle(.red)
+            } else if recoverySession {
+                // Off, the line under Access has said who can connect.
+                if session.adb { Text("ADB over network turns off when Recovery restarts or stops.") }
             } else if session.adb {
-                Text("Android asks before a new computer or app connects. This turns off when Android stops or USB debugging goes off.")
+                if model.keepsAdbOverNetwork {
+                    Text(
+                        "Android asks before a new computer or app connects. ADB over network turns on each time Android starts until USB debugging or Start with Android is turned off.",
+                        comment:
+                            "Under ADB over network while it is on and Start with Android is on. ADB over network and Start with Android are the switches above; USB debugging is Android's setting."
+                    )
+                } else {
+                    Text(
+                        "Android asks before a new computer or app connects. This turns off when Android stops or USB debugging goes off."
+                    )
+                }
             } else if !model.adbOverNetworkAvailable {
                 Text("Turn on USB debugging in Android\u{2019}s Developer options first.")
+            } else if model.keepsAdbOverNetwork {
+                Text(
+                    "Lets a computer on your network, or an app on this device, connect with adb. ADB over network turns on each time Android starts until USB debugging or Start with Android is turned off.",
+                    comment: "Under ADB over network while it is off and Start with Android is on.")
             } else {
                 Text("Lets a computer on your network, or an app on this device, connect with adb.")
             }
         }
         .id("developer")
+    }
+
+    /// Under Access, who can connect with the choice made: nothing asks before a connection in
+    /// Recovery. The warning of the local network has an orange sign and its sentence in the text
+    /// colour (orange text is too faint on the row); the sign is the sentence's first baseline and
+    /// says nothing more to VoiceOver.
+    private func recoveryAdbWho(_ scope: AdbBindScope) -> some View {
+        let network = scope == .allInterfaces
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: network ? "exclamationmark.triangle.fill" : "info.circle")
+                .foregroundStyle(network ? Color.orange : Color.secondary)
+                .accessibilityHidden(true)
+            Group {
+                if network {
+                    Text("Any device on your network can connect without confirmation.")
+                } else {
+                    Text("A computer over USB or an app on this device can connect without confirmation.")
+                }
+            }
+            .foregroundStyle(network ? Color.primary : Color.secondary)
+            Spacer(minLength: 0)
+        }
+        .font(.subheadline)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("settings-recovery-adb-who")
     }
 
     /// The entrance to the text message bar: Settings closes, as Install APK
@@ -415,23 +682,44 @@ struct SessionSettingsSheet: View {
         .accessibilityIdentifier("settings-text-message")
     }
 
-    /// The command to type, under the line that says where, with a button that
-    /// copies it.
-    private func connectCommand(_ command: String, heading: LocalizedStringKey) -> some View {
+    /// The commands to type, under the line that says where, each with a button that copies it.
+    /// `place` tells the places apart: the same command can stand under two headings.
+    private func connectCommands(
+        _ commands: [ConnectCommand], place: String, heading: LocalizedStringKey
+    ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(heading)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-                Text(command)
-                    .font(.system(.callout, design: .monospaced).weight(.medium))
+            ForEach(commands, id: \.self) { command in
+                connectCommand(command, place: place)
+            }
+        }
+        .padding(.vertical, 4)
+        .id("adb-commands-\(place)")
+    }
+
+    private func connectCommand(_ command: ConnectCommand, place: String) -> some View {
+        let key = CopiedCommand(place: place, command: command.text)
+        return HStack(spacing: 10) {
+            // It is read to be typed, in one size for every command: on one line, or, where the
+            // line is too narrow for it, the verb over the target.
+            ViewThatFits(in: .horizontal) {
+                Text(command.text)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .textSelection(.enabled)
-                Spacer(minLength: 0)
-                Button {
-                    UIPasteboard.general.string = command
-                    withAnimation(.snappy) { copied = command }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(command.verb)
+                    Text(command.target)
+                }
+            }
+            .font(.system(.footnote, design: .monospaced).weight(.medium))
+            .textSelection(.enabled)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityRepresentation { Text(verbatim: command.text) }
+            Button {
+                PasteboardCopy.write(command.text) {
+                    withAnimation(.snappy) { copied = key }
                     // The feedback of an earlier press does not end this one's.
                     copyReset?.cancel()
                     copyReset = Task {
@@ -439,23 +727,22 @@ struct SessionSettingsSheet: View {
                         guard !Task.isCancelled else { return }
                         withAnimation(.snappy) { copied = nil }
                     }
-                } label: {
-                    Image(systemName: copied == command ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 15, weight: .semibold))
-                        .contentTransition(.symbolEffect(.replace))
-                        .frame(width: 36, height: 36)
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(copied == command ? "Copied" : "Copy command")
-                // Two rows have this button: the command tells them apart.
-                .accessibilityValue(command)
+            } label: {
+                Image(systemName: copied == key ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 15, weight: .semibold))
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 36, height: 36)
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 4)
-            .frame(minHeight: 46)
-            .background(Color(.tertiarySystemFill), in: .rect(cornerRadius: 12, style: .continuous))
+            .buttonStyle(.borderless)
+            .accessibilityLabel(copied == key ? "Copied" : "Copy command")
+            // The rows that have this button: the command tells them apart.
+            .accessibilityValue(command.text)
         }
-        .padding(.vertical, 4)
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .frame(minHeight: 46)
+        .background(Color(.tertiarySystemFill), in: .rect(cornerRadius: 12, style: .continuous))
     }
 
     // MARK: Pointer
@@ -525,9 +812,16 @@ struct SessionSettingsSheet: View {
     private func stats(_ session: SessionState) -> some View {
         @Bindable var session = session
         let memoryMiB = model.guest?.memoryMiB ?? Limits.defaultMemoryRangeMiB.lowerBound
+        #if !NO_JIT
+        let jit = model.runOnJit
+        #endif
         return Section("Stats") {
             LabeledContent {
                 HStack(spacing: 10) {
+                    // The engine this run is on, where there is one to say.
+                    #if !NO_JIT
+                    if let jit { JitTag(jit: jit) }
+                    #endif
                     Sparkline(values: session.readout.history)
                         .frame(width: 44, height: 18)
                     value(session.readout.cpuText)
@@ -551,10 +845,12 @@ struct SessionSettingsSheet: View {
             } label: {
                 rowLabel("VRAM", symbol: "cube")
             }
-            LabeledContent {
-                value(session.readout.fpsText)
-            } label: {
-                rowLabel("Frame rate", symbol: "speedometer")
+            if !recoverySession {
+                LabeledContent {
+                    value(session.readout.fpsText)
+                } label: {
+                    rowLabel("Frame rate", symbol: "speedometer")
+                }
             }
             Toggle(isOn: $session.showStats.animation(.snappy)) {
                 rowLabel("Show on screen", symbol: "rectangle.topthird.inset.filled")
@@ -590,6 +886,21 @@ struct SessionSettingsSheet: View {
     }
 }
 
+/// A command to type, in the two parts it may break between.
+private struct ConnectCommand: Hashable {
+    let verb: String
+    let target: String
+
+    var text: String { "\(verb) \(target)" }
+}
+
+/// The command a press of Copy last copied, and the place it stands in: the same command can stand
+/// under two headings, and a press ticks only the row it was on.
+private struct CopiedCommand: Equatable {
+    let place: String
+    let command: String
+}
+
 extension View {
     /// Settings over a session, which hides the status bar. The sheet is
     /// handed the model and keeps the status bar hidden too: on a Mac, SwiftUI
@@ -598,13 +909,56 @@ extension View {
     /// from the session's flips its visibility on every layout until AppKit
     /// ends the application.
     func sessionSettings(isPresented: Binding<Bool>, large: Bool, model: AppModel) -> some View {
-        sheet(isPresented: isPresented) {
-            SessionSettingsSheet(large: large)
-                .environment(model)
-                .statusBarHidden(true)
-                // On a turned inner display the sheet rises to the fold and
-                // lets touches through to the guest above it.
-                .foldSheet(model, reachesBehind: true)
+        sheet(isPresented: isPresented, onDismiss: { model.settingsDismissed() }) {
+            PresentedSessionSettings(large: large, model: model)
         }
+    }
+}
+
+/// A page's size while `page`, and the system's own otherwise. With the full
+/// height as its only one, a sheet of the system's own size is a small card in
+/// the middle of an iPad.
+private struct SettingsSizing: PresentationSizing {
+    let page: Bool
+
+    func proposedSize(for root: PresentationSizingRoot, context: PresentationSizingContext) -> ProposedViewSize {
+        page
+            ? PagePresentationSizing.page.proposedSize(for: root, context: context)
+            : AutomaticPresentationSizing.automatic.proposedSize(for: root, context: context)
+    }
+}
+
+/// The sheet as it is presented over a session. While VoiceOver runs it has the
+/// full height alone: at less it is not modal, and VoiceOver gives a touch meant
+/// for it to what is behind, where Android's screen reader makes the display one
+/// element as large as the screen.
+private struct PresentedSessionSettings: View {
+    let large: Bool
+    let model: AppModel
+    /// Read when the sheet comes up and whenever VoiceOver turns on or off
+    /// while it is up.
+    @State private var voiceOver: Bool
+
+    init(large: Bool, model: AppModel) {
+        self.large = large
+        self.model = model
+        _voiceOver = State(initialValue: model.voiceOverRunning())
+    }
+
+    var body: some View {
+        SessionSettingsSheet(large: large, voiceOver: voiceOver)
+            .environment(model)
+            // The sheet follows the interface, which stays upright whatever Android does.
+            .environment(\.androidTurn, .upright)
+            .statusBarHidden(true)
+            // On a turned inner display the sheet rises to the fold and
+            // lets touches through to the guest above it.
+            .foldSheet(model, reachesBehind: true, fullHeight: voiceOver)
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in
+                voiceOver = model.voiceOverRunning()
+            }
+            // A change between reading it in `init` and listening above is not heard.
+            .onAppear { voiceOver = model.voiceOverRunning() }
     }
 }

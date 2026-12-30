@@ -40,9 +40,7 @@ extension AppModel {
             runningSeconds: virtualMachineRuns ? feedbackServices.runningSeconds(self) : nil,
             boot: bootingInformation(),
             freeSpaceBytes: host.freeStorageBytes, memoryEntitlements: host.memoryEntitlements,
-            thermalState: Self.thermalName(ProcessInfo.processInfo.thermalState), heatLimitOn: heatLimitOn,
-            bluetooth: SendFeedbackInformation.Bluetooth(
-                switchOn: guest?.bluetooth, offered: bluetoothOffered, access: bluetoothAccess))
+            thermalState: Self.thermalName(ProcessInfo.processInfo.thermalState), heatLimitOn: heatLimitOn)
     }
 
     /// The virtual machine is starting: the boot screen is up and Android has
@@ -52,17 +50,12 @@ extension AppModel {
         return false
     }
 
-    /// What the virtual machine printed in this boot, as the runtime's session
-    /// record last quoted it: at most 4 KiB, from a checkpoint a few seconds
-    /// old. Only the running record of the boot under way counts
-    /// (`BootRecordBinding`): the record of a session that ended, of another
-    /// process, of an earlier boot or left in the file as the run began says
-    /// nothing of this one. nil where there is no such record or it has no
-    /// output yet.
-    func startOutput() -> String? {
-        guard let diagnosticsDirectory, let bootRecord else { return nil }
-        let record = SessionRecord.read(at: diagnosticsDirectory.appendingPathComponent(BugReportAttachments.sessionRecord))
-        return bootRecord.output(of: record)
+    /// The boot's own record snapshot, for both the diagnostic line and its
+    /// console quote. A record of an earlier boot counts as missing.
+    func startSessionRecord() -> SessionRecord.ReadResult {
+        guard let diagnosticsDirectory, let bootRecord else { return .missing }
+        let url = diagnosticsDirectory.appendingPathComponent(BugReportAttachments.sessionRecord)
+        return bootRecord.read(at: url)
     }
 
     /// Where a start that is still under way has got, for the mail written
@@ -77,7 +70,9 @@ extension AppModel {
     }
 
     private static var buildConfiguration: String {
-        #if DEBUG
+        #if ALTSTORE
+        "AltStore"
+        #elseif DEBUG
         "Debug"
         #else
         "Release"

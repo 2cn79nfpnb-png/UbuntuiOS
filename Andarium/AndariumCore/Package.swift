@@ -28,9 +28,7 @@ let package = Package(
             dependencies: [.product(name: "GuestHostCore", package: "Core")],
             resources: [.process("Resources/Localizable.xcstrings")]
         ),
-        // Simulated controllers, the guest end of the gamepad and Bluetooth wires and
-        // the layer below the Bluetooth controller, for tests and the probe tools. The application never links it; the hosted
-        // tests do.
+        // App fakes for hosted tests and probe tools.
         .target(
             name: "AndariumCoreTestSupport",
             dependencies: ["AndariumCore"]
@@ -51,20 +49,26 @@ let package = Package(
             name: "AndariumFollowXLogic",
             swiftSettings: [.define("FOLLOW_X")]
         ),
+        // A test-only tool that plays the application's side of Android's fingerprint
+        // sensor, with a scripted person and device, to the guest's sensor.
+        .executableTarget(
+            name: "andarium-faceid-probe",
+            dependencies: ["AndariumCore"]
+        ),
         // A test-only tool that plays a gamepad script to the guest's relay.
         .executableTarget(
             name: "andarium-gamepad-probe",
-            dependencies: ["AndariumCore", "AndariumCoreTestSupport"]
-        ),
-        // A test-only tool that runs the Bluetooth controller, with no radio behind
-        // it, against the guest's Bluetooth stream.
-        .executableTarget(
-            name: "andarium-bluetooth-probe",
-            dependencies: ["AndariumCore", "AndariumCoreTestSupport"]
+            dependencies: [
+                "AndariumCore",
+                .product(name: "GuestHostCoreTestSupport", package: "Core"),
+            ]
         ),
         .testTarget(
             name: "AndariumCoreTests",
-            dependencies: ["AndariumCore", "AndariumCoreTestSupport", "AndariumFeedbackLogic", "AndariumFollowXLogic"]
+            dependencies: [
+                "AndariumCore", "AndariumCoreTestSupport", "AndariumFeedbackLogic", "AndariumFollowXLogic",
+                .product(name: "GuestHostCoreTestSupport", package: "Core"),
+            ]
         ),
     ]
 )

@@ -162,6 +162,14 @@ private:
     std::function<bool()> gpuHeld_;
 };
 
+/* A wake reply decides whether forwards may reopen. The application has
+ * resumed even when the guest has yet to confirm its wake. */
+inline void resumeAfterWake(Lifecycle& lifecycle, int result, auto&& confirmForwardResume)
+{
+    confirmForwardResume(result);
+    lifecycle.resume();
+}
+
 class Machine {
 public:
     virtual ~Machine() = default;
@@ -169,10 +177,19 @@ public:
     /* Builds the boot: everything that belongs to one guest (its Virtio
      * services, its connection to the GPU, the registrations that route the
      * application's input to it) and its kernel command line. `restarts` is
-     * the number of restarts so far; a restarted boot also picks its Android
-     * ramdisk again and takes the GPU's next connection. False, with the
-     * reason reported, when it cannot be built. */
-    [[nodiscard]] virtual bool startBoot(unsigned restarts) = 0;
+     * the number of restarts so far. A restart picks its Android ramdisk
+     * once, and each attempt opens a GPU connection. False, with the reason
+     * reported, when construction fails. */
+    [[nodiscard]] virtual bool startBoot(unsigned restarts, bool retry) = 0;
+
+    /* The result of the run when the last startBoot returned false. */
+    [[nodiscard]] virtual int startBootFailure() noexcept
+    {
+        return -UML_EMULATOR_RUNTIME_ERROR;
+    }
+
+    /* Brackets each entry, including retries with a fresh boot. */
+    virtual void setRunAttemptActive(bool) {}
 
     /* Runs the guest of the boot: uml_emulator_run. */
     [[nodiscard]] virtual int enter() = 0;
@@ -210,6 +227,12 @@ public:
 
     /* Says something once, on the log. */
     virtual void say(const std::string& message) noexcept = 0;
+
+    /* The guard stopped a guest that kept restarting early: the guest's last
+     * run ended as a restart, and `message` is why it is not booted again. The
+     * record of the session, which says the guest restarted, says this
+     * instead. */
+    virtual void restartLoopStopped(const std::string& /*message*/) noexcept {}
 
     /* The restart event KERNARIUM_RUNTIME_RESTART_BEGAN: the guest asked to
      * restart, and its services are stopped. */
@@ -316,6 +339,14 @@ private:
     return status;
 }
 
+[[nodiscard]] inline int enter(Machine& machine)
+{
+    machine.setRunAttemptActive(true);
+    const int status = machine.enter();
+    machine.setRunAttemptActive(false);
+    return status;
+}
+
 } // namespace detail
 
 /* Runs the loop and returns what the application's run returns: the last
@@ -330,50 +361,36 @@ private:
     RestartLoopGuard guard;
     unsigned restarts = 0;
     for (;;) {
-        if (restarts != 0 && !detail::waitForRelease(machine, timing))
-            return 0;
-        if (!machine.startBoot(restarts))
-            return -UML_EMULATOR_RUNTIME_ERROR;
-        /* The application may have asked for the hold while the boot was
-         * built, after the look above: a restarted guest is not run behind a
-         * hold either. A stop ends this wait as it ends a stop right after
-         * startBoot: the loop returns, and the machine drops the boot it
-         * built. The first boot is run as asked: a hold that comes while it is
-         * built is applied to the GPU it has (the runtime's registration).
-         * What remains is a hold that lands as or after the guest runs, which
-         * is the ordinary held state of a running guest. */
-        if (restarts != 0 && !detail::waitForRelease(machine, timing))
-            return 0;
-        guard.boot_started(machine.now());
-        /* A stop that came between two boots was dropped by the handle: the
-         * library does not inherit a request made while idle. */
-        if (machine.stopRequested())
-            return 0;
-
         int status;
-        {
-            /* Asks the restarted guest's console whether it answers until
-             * this run ends. */
-            std::optional<detail::BootWatcher> watcher;
-            if (restarts != 0)
-                watcher.emplace(machine, restarts, timing);
-
-            status = machine.enter();
-            /* The library refuses to take a restarted guest back while a
-             * kernel thread of the old one is still ending, and changes
-             * nothing when it does. */
-            for (unsigned attempt = 1;
-                 restarts != 0 && status == -UML_EMULATOR_RUNTIME_ERROR &&
-                 attempt <= uml::emulator::restart_run_retries &&
-                 !machine.stopRequested();
-                 ++attempt) {
-                machine.say(
-                    "the restarted guest is not handed back yet; trying "
-                    "again (" + std::to_string(attempt) + " of " +
-                    std::to_string(uml::emulator::restart_run_retries) + ")");
-                machine.pause(uml::emulator::restart_run_retry_delay);
-                status = machine.enter();
+        for (unsigned attempt = 0;; ++attempt) {
+            if (restarts != 0 && !detail::waitForRelease(machine, timing))
+                return 0;
+            if (!machine.startBoot(restarts, attempt != 0))
+                return machine.startBootFailure();
+            /* A hold or stop can arrive during construction. */
+            if ((restarts != 0 && !detail::waitForRelease(machine, timing)) ||
+                machine.stopRequested()) {
+                machine.stopBoot();
+                return 0;
             }
+            {
+                std::optional<detail::BootWatcher> watcher;
+                if (restarts != 0)
+                    watcher.emplace(machine, restarts, timing);
+                guard.boot_started(machine.now());
+                status = detail::enter(machine);
+            }
+            if (restarts == 0 || status != -UML_EMULATOR_RUNTIME_ERROR ||
+                attempt == uml::emulator::restart_run_retries)
+                break;
+            machine.stopBoot();
+            if (machine.stopRequested())
+                return 0;
+            machine.say(
+                "the restarted guest is not handed back yet; trying "
+                "again (" + std::to_string(attempt + 1) + " of " +
+                std::to_string(uml::emulator::restart_run_retries) + ")");
+            machine.pause(uml::emulator::restart_run_retry_delay);
         }
 
         RunEnd end;
@@ -397,10 +414,15 @@ private:
          * link. */
         machine.stopBoot();
         machine.resetLink();
+        /* A quit that came while the services stopped is the user's, not the
+         * loop's: the session record must not say the loop ended it. */
+        if (machine.stopRequested())
+            return 0;
         if (!guard.may_restart(machine.now(), end.completion)) {
-            machine.say(
-                "the guest " + guard.end_message() +
-                "; not booting it again");
+            const std::string stopped =
+                "the guest " + guard.end_message() + "; not booting it again";
+            machine.say(stopped);
+            machine.restartLoopStopped(stopped);
             return KERNARIUM_RUNTIME_RESULT_RESTART_LOOP;
         }
         ++restarts;

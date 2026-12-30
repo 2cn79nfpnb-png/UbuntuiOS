@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Packages of the image's base root: [core] and [extra] of the pinned Arch Linux
+# Archive day, 64-bit; the 32-bit libraries are in `lib32.txt`. One name per line;
+# dependencies come with them, and a dependency with several providers must be
+# named here. `packages.tsv` of an image lists the closure. This is the smallest
+# set that reaches Steam's sign-in.
+
+# The system.
+filesystem
+glibc
+bash
+coreutils
+findutils
+grep
+sed
+gawk
+tar
+gzip
+bzip2
+xz
+zstd
+util-linux
+shadow
+procps-ng
+kmod
+e2fsprogs
+lsof
+licenses
+ca-certificates
+systemd
+systemd-sysvcompat
+dbus
+polkit
+sudo
+python
+curl
+
+# Display: the compositor, its X server, the tools Steam and the overlay run.
+gamescope
+xorg-xwayland
+xorg-xauth
+xorg-xwininfo
+xorg-xrandr
+xorg-xset
+ttf-dejavu
+
+# Graphics. Arch's mesa is replaced by the guest graphics runtime where that
+# installs; its libraries are the ones the runtime links and Steam loads.
+mesa
+mesa-utils
+vulkan-tools
+libglvnd
+libva
+libvdpau
+libdrm
+wayland
+libxkbcommon
+libxshmfence
+libxcb
+libx11
+libxext
+libxfixes
+libxrender
+libxrandr
+libxxf86vm
+libxdamage
+libxcomposite
+libxcursor
+libxinerama
+libxi
+libxtst
+libsm
+libice
+xcb-util-keysyms
+expat
+
+# Audio.
+pipewire
+pipewire-pulse
+wireplumber
+alsa-lib
+libpulse
+openal
+
+# What Valve's 64-bit client loads.
+nss
+nspr
+gnutls
+libcups
+fontconfig
+freetype2
+libunwind
+gtk3
+gdk-pixbuf2
+sdl3
+libnm
+
+# The network service Steam's own pages talk to: its Network page reads
+# NetworkManager and has no way on while there is none.
+networkmanager
+# iproute2, which NetworkManager needs, links iptables' libxtables: two packages provide it.
+iptables-legacy

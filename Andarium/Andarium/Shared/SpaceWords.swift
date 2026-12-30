@@ -3,15 +3,18 @@
 import AndariumCore
 import Foundation
 
-/// The words of a start the device has too little space for, in the person's
-/// language. `StartSpace` (GuestHostCore) says them in English for Kernarium,
-/// which is not localized; the figures come from it.
+/// The title of the alert at a start the device has too little space for; its
+/// text is the low-space card's (`SnapshotWords.lowSpaceText`), with the figure
+/// the start asked for.
 enum StartSpaceWords {
     static let title = String(localized: "Not enough free space")
+}
 
-    static func message(neededBytes: UInt64, freeBytes: UInt64, device: String) -> String {
-        String(
-            localized: "Starting needs \(Formats.size(bytes: neededBytes)) free. This \(device) has \(Formats.size(bytes: freeBytes)).")
+/// What Home says when Resize is asked at the largest size storage can have.
+enum StorageSizeWords {
+    /// The alert's title; the figure is the last size Resize offers.
+    static func largest(gib: Int) -> String {
+        String(localized: "\(Formats.size(gib: gib)) is the largest size")
     }
 }
 

@@ -11,10 +11,12 @@
 #include "jit_sme_support.hpp"
 
 #include "cpu/arm64/fp_environment.hpp"
+#include "memory/guest_copy.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -79,9 +81,11 @@ void materialize(CpuState &cpu) noexcept {
   std::array<JitStoreRange, 2> stored{};
   for (std::size_t page = 0; page < pages; ++page) {
     if (load) {
-      std::memcpy(file + completed, host[page], lengths[page]);
+      ::uml::memory::load_from_guest(file + completed, host[page],
+                                     lengths[page]);
     } else {
-      std::memcpy(host[page], file + completed, lengths[page]);
+      ::uml::memory::store_to_guest(host[page], file + completed,
+                                    lengths[page]);
       stored[page] = {reinterpret_cast<std::uintptr_t>(host[page]),
                       lengths[page]};
     }
@@ -122,8 +126,6 @@ public:
           return current;
         pages_[count_] = page;
         hosts_[count_] = host - (current - page);
-        low_[count_] = page_size;
-        high_[count_] = 0;
         ++count_;
       }
       done += std::min<std::size_t>(size - done, page_size - (current - page));
@@ -141,11 +143,12 @@ public:
       const auto index = slot(page);
       auto *const host = hosts_[index] + offset;
       if (load_) {
-        std::memcpy(data + done, host, length);
+        ::uml::memory::load_from_guest(data + done, host, length);
       } else {
-        std::memcpy(host, data + done, length);
-        low_[index] = std::min(low_[index], offset);
-        high_[index] = std::max(high_[index], offset + length);
+        ::uml::memory::store_to_guest(host, data + done, length);
+        for (auto slot = offset / granule; slot <= (offset + length - 1U) / granule;
+             ++slot)
+          written_[index].set(slot);
       }
       done += length;
     }
@@ -154,13 +157,26 @@ public:
   void publish(CpuState &cpu) const noexcept {
     if (load_)
       return;
-    std::array<JitStoreRange, 2> stored{};
+    /* Consecutive touched granules share a range. A gap may contain a
+     * reservation that none of the active lanes wrote. */
+    std::array<JitStoreRange, 2U * ((granules_per_page + 1U) / 2U)> stored;
     std::size_t ranges = 0;
-    for (unsigned index = 0; index < count_; ++index)
-      if (low_[index] < high_[index])
+    for (unsigned index = 0; index < count_; ++index) {
+      const auto &written = written_[index];
+      for (std::size_t first = 0; first < written.size();) {
+        if (!written.test(first)) {
+          ++first;
+          continue;
+        }
+        auto end = first + 1U;
+        while (end < written.size() && written.test(end))
+          ++end;
         stored[ranges++] = {
-            reinterpret_cast<std::uintptr_t>(hosts_[index] + low_[index]),
-            high_[index] - low_[index]};
+            reinterpret_cast<std::uintptr_t>(hosts_[index] + first * granule),
+            (end - first) * granule};
+        first = end;
+      }
+    }
     jit::semantic::invalidate_store_ranges(
         cpu, std::span<const JitStoreRange>{stored}.first(ranges));
   }
@@ -184,8 +200,9 @@ private:
   bool load_;
   std::array<std::uint64_t, 2> pages_{};
   std::array<std::byte *, 2> hosts_{};
-  std::array<std::size_t, 2> low_{};
-  std::array<std::size_t, 2> high_{};
+  static constexpr auto granule = jit::semantic::reservation_granule;
+  static constexpr auto granules_per_page = page_size / granule;
+  std::array<std::bitset<granules_per_page>, 2> written_{};
   unsigned count_ = 0;
 };
 

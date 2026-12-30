@@ -25,6 +25,39 @@ HARNESS_STOP = ((signal.SIGINT, 45), (signal.SIGTERM, 20), (signal.SIGKILL, 5))
 LEAF_CLEANUP_GRACE = sum(timeout for _, timeout in HARNESS_STOP) + 10
 
 
+SUPPORT = Path(__file__).resolve().parents[1] / "support"
+
+
+def support_guest() -> Any:
+    """The shared guest support module (``support/guest.py``), imported on
+    first use: every runner that starts an emulator asks its guard first."""
+    import sys
+
+    if str(SUPPORT) not in sys.path:
+        sys.path.insert(0, str(SUPPORT))
+    import guest
+
+    return guest
+
+
+def refuse_beside_stuck_exit() -> None:
+    """Raise EmulatorExitStuck while an emulator's exit is stuck on this host.
+
+    The emulator's own end can stay in the kernel with the host's device held,
+    and nothing that starts beside it reaches the device."""
+    support_guest().refuse_beside_stuck_exit()
+
+
+def is_stuck_exit(error: BaseException) -> bool:
+    """Whether ``error`` is the emulator's exit stuck in the kernel."""
+    return isinstance(error, support_guest().EmulatorExitStuck)
+
+
+def require_not_in_exit(process_id: int, when: str) -> None:
+    """Raise EmulatorExitStuck when ``process_id`` is in the kernel's exit."""
+    support_guest().require_not_in_exit(process_id, when)
+
+
 class OwnershipError(RuntimeError):
     """A nested owner has not proved that its exact child was reaped."""
 
@@ -75,9 +108,12 @@ class Interrupts:
             signal.signal(number, signal.SIG_IGN)
 
 
-def stop_process(process: subprocess.Popen[bytes],
-                 stages: Sequence[tuple[int, float]]) -> None:
-    """Reap only the direct child; repeated signals cannot skip its fallback."""
+def stop_process(process: subprocess.Popen[bytes], stages: Sequence[tuple[int, float]]) -> None:
+    """Reap only the direct child; repeated signals cannot skip its fallback.
+
+    A child that outlives a stage in the kernel's exit takes no signal, and the
+    next stage's would only wait out its own bound: it is the stuck exit, and
+    nothing more is sent to it (EmulatorExitStuck)."""
     with Interrupts() as interrupts:
         interrupts.cleanup()
         for number, timeout in stages:
@@ -91,6 +127,7 @@ def stop_process(process: subprocess.Popen[bytes],
                 process.wait(timeout=timeout)
                 return
             except subprocess.TimeoutExpired:
+                require_not_in_exit(process.pid, f"{timeout:g} s after signal {number}")
                 if number == stages[-1][0]:
                     raise
 
@@ -98,18 +135,20 @@ def stop_process(process: subprocess.Popen[bytes],
 class Journal:
     def __init__(self, setting: str) -> None:
         value = json.loads(setting)
-        if (not isinstance(value, dict) or set(value) != {"path", "token"}
-                or not isinstance(value["path"], str)
-                or not isinstance(value["token"], str)
-                or re.fullmatch(r"[0-9a-f]{32}", value["token"]) is None):
+        if (
+            not isinstance(value, dict)
+            or set(value) != {"path", "token"}
+            or not isinstance(value["path"], str)
+            or not isinstance(value["token"], str)
+            or re.fullmatch(r"[0-9a-f]{32}", value["token"]) is None
+        ):
             raise OwnershipError("invalid guest ownership setting")
         self.path = Path(value["path"])
         if not self.path.is_absolute() or self.path.name != JOURNAL_NAME:
             raise OwnershipError("guest ownership requires its exact absolute journal")
         self.output = self.path.open("x", encoding="ascii")
         try:
-            self.write({"event": "starting", "token": value["token"],
-                        "owner_pid": os.getpid()})
+            self.write({"event": "starting", "token": value["token"], "owner_pid": os.getpid()})
         except BaseException:
             self.close()
             raise
@@ -126,8 +165,11 @@ class SocketOwnership:
     """Retire only the observed socket of this launch, after its child is reaped."""
 
     def __init__(self, command: Sequence[str]) -> None:
-        paths = [argument.split("=", 1)[1] for argument in command
-                 if argument.startswith("--virtio-serial-socket=")]
+        paths = [
+            argument.split("=", 1)[1]
+            for argument in command
+            if argument.startswith("--virtio-serial-socket=")
+        ]
         if len(paths) > 1:
             raise OwnershipError("multiple guest artifact sockets")
         self.path = Path(paths[0]) if paths else None
@@ -144,9 +186,12 @@ class SocketOwnership:
         except FileNotFoundError:
             return
         identity = (details.st_dev, details.st_ino)
-        if (not stat.S_ISSOCK(details.st_mode) or details.st_uid != os.getuid()
-                or stat.S_IMODE(details.st_mode) != 0o600
-                or self.identity not in (None, identity)):
+        if (
+            not stat.S_ISSOCK(details.st_mode)
+            or details.st_uid != os.getuid()
+            or stat.S_IMODE(details.st_mode) != 0o600
+            or self.identity not in (None, identity)
+        ):
             raise OwnershipError("guest artifact socket ownership changed")
         self.identity = identity
 
@@ -157,18 +202,24 @@ class SocketOwnership:
             details = self.path.lstat()
         except FileNotFoundError:
             return
-        if (self.identity != (details.st_dev, details.st_ino)
-                or not stat.S_ISSOCK(details.st_mode) or details.st_uid != os.getuid()):
+        if (
+            self.identity != (details.st_dev, details.st_ino)
+            or not stat.S_ISSOCK(details.st_mode)
+            or details.st_uid != os.getuid()
+        ):
             raise OwnershipError("cannot retire an unobserved or replaced artifact socket")
         self.path.unlink()
 
 
 @contextmanager
-def managed_child(command: Sequence[str], *,
-                  stop: Callable[[subprocess.Popen[bytes]], None],
-                  cleanup: Callable[[], None] = lambda: None,
-                  journal_setting: str | None = None,
-                  **popen_options: Any) -> Iterator[subprocess.Popen[bytes]]:
+def managed_child(
+    command: Sequence[str],
+    *,
+    stop: Callable[[subprocess.Popen[bytes]], None],
+    cleanup: Callable[[], None] = lambda: None,
+    journal_setting: str | None = None,
+    **popen_options: Any,
+) -> Iterator[subprocess.Popen[bytes]]:
     """Arm cleanup before Popen, including failures in subsequent setup.
 
     Only the emulator owner writes a journal. Its final record follows wait()
@@ -180,6 +231,7 @@ def managed_child(command: Sequence[str], *,
         try:
             if journal_setting is not None:
                 journal = Journal(journal_setting)
+            refuse_beside_stuck_exit()
             process = subprocess.Popen(command, **popen_options)
             if journal is not None:
                 journal.write({"event": "started", "pid": process.pid})
@@ -190,14 +242,22 @@ def managed_child(command: Sequence[str], *,
             try:
                 try:
                     if process is not None:
-                        stop(process)
-                        return_code = process.wait(timeout=5)
+                        try:
+                            stop(process)
+                            return_code = process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            # One in the kernel's exit is its own error, and
+                            # nothing else starts on this host after it.
+                            require_not_in_exit(process.pid, "after it was stopped")
+                            raise
                 finally:
                     cleanup()
                 if journal is not None:
-                    journal.write({"event": "not-started"} if process is None else
-                                  {"event": "reaped", "pid": process.pid,
-                                   "return_code": return_code})
+                    journal.write(
+                        {"event": "not-started"}
+                        if process is None
+                        else {"event": "reaped", "pid": process.pid, "return_code": return_code}
+                    )
             finally:
                 if journal is not None:
                     journal.close()
@@ -231,27 +291,40 @@ def validate_journal(path: Path, token: str, *, required: bool = False) -> None:
 
     try:
         payload = payload.decode("ascii")
-        records = [json.loads(line, object_pairs_hook=unique_fields)
-                   for line in payload.splitlines()]
+        records = [
+            json.loads(line, object_pairs_hook=unique_fields) for line in payload.splitlines()
+        ]
     except (ValueError, UnicodeError) as error:
         raise OwnershipError("invalid guest ownership journal encoding") from error
-    if (not payload.endswith("\n") or len(records) not in (2, 3)
-            or not all(isinstance(record, dict) for record in records)):
+    if (
+        not payload.endswith("\n")
+        or len(records) not in (2, 3)
+        or not all(isinstance(record, dict) for record in records)
+    ):
         raise OwnershipError("guest ownership acknowledgement is incomplete")
     first = records[0]
-    if (set(first) != {"event", "token", "owner_pid"}
-            or first["event"] != "starting" or first["token"] != token
-            or type(first["owner_pid"]) is not int or first["owner_pid"] <= 1):
+    if (
+        set(first) != {"event", "token", "owner_pid"}
+        or first["event"] != "starting"
+        or first["token"] != token
+        or type(first["owner_pid"]) is not int
+        or first["owner_pid"] <= 1
+    ):
         raise OwnershipError("guest ownership journal belongs to another run")
     if len(records) == 2 and records[1] == {"event": "not-started"} and not required:
         return
     if len(records) != 3:
         raise OwnershipError("guest ownership acknowledgement is incomplete")
     started, reaped = records[1:]
-    if (set(started) != {"event", "pid"} or started["event"] != "started"
-            or type(started["pid"]) is not int or started["pid"] <= 1
-            or set(reaped) != {"event", "pid", "return_code"}
-            or reaped["event"] != "reaped" or type(reaped["pid"]) is not int
-            or reaped["pid"] != started["pid"]
-            or type(reaped["return_code"]) is not int):
+    if (
+        set(started) != {"event", "pid"}
+        or started["event"] != "started"
+        or type(started["pid"]) is not int
+        or started["pid"] <= 1
+        or set(reaped) != {"event", "pid", "return_code"}
+        or reaped["event"] != "reaped"
+        or type(reaped["pid"]) is not int
+        or reaped["pid"] != started["pid"]
+        or type(reaped["return_code"]) is not int
+    ):
         raise OwnershipError("guest ownership acknowledgement does not match its child")

@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Check that the privacy manifest check finds each problem it lists.
+"""Check that the privacy manifest check finds each problem it lists, and
+that the applications' own sources name no API their manifests leave
+undeclared.
 
 Each case builds a small iOS framework with a real binary, so the check reads
-the symbols and the Objective-C selectors a build produces.
+the symbols and the Objective-C selectors a build produces. Neither
+application declares system boot time (Kernarium ships no manifest of its
+own), so the sources that go into their executables name neither
+`systemUptime` nor `mach_absolute_time`, comments aside.
 """
 
 from __future__ import annotations
+
+import re
 
 __import__("sys").dont_write_bytecode = True
 
@@ -19,6 +26,32 @@ import tempfile
 from pathlib import Path
 
 TIMEOUT_SECONDS = 120
+
+ROOT = Path(__file__).resolve().parents[3]
+
+# The directories of the code that goes into an application's executable.
+APPLICATION_SOURCES = (
+    "Andarium/Andarium",
+    "Andarium/AndariumCore/Sources",
+    "GuestHost/Core/Sources",
+    "GuestHost/Sources",
+    "GuestHost/UI",
+    "Kernarium/Kernarium",
+)
+SOURCE_SUFFIXES = {".swift", ".h", ".hpp", ".c", ".cpp", ".m", ".mm"}
+# Files the audit must still be reading: the ones that measure intervals.
+AUDITED = (
+    "Andarium/Andarium/Live/LiveRuntime.swift",
+    "Andarium/AndariumCore/Sources/AndariumCore/Adb/InteractiveShell.swift",
+    "GuestHost/Core/Sources/GuestHostCore/MonotonicClock.swift",
+    "Kernarium/Kernarium/ContentView.swift",
+)
+BOOT_TIME_NAME = re.compile(r"\b(?:systemUptime|mach_absolute_time)\b")
+# A comment is not code. A string is kept, as Swift interpolates code into one,
+# and is matched so that `//` or `/*` inside it starts no comment.
+COMMENT_OR_STRING = re.compile(
+    r'"""(?:\\.|(?!""").)*"""|"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', re.DOTALL
+)
 
 CLEAN = "int fixture(int value) { return value + 1; }\n"
 STAT = (
@@ -55,11 +88,23 @@ def compile_library(root: Path, name: str, source: str, output: Path) -> None:
     extension = "m" if "#import" in source else "c"
     source_path = root / f"{name}.{extension}"
     source_path.write_text(source, encoding="utf-8")
-    built = run([
-        "xcrun", "--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios26.0",
-        "-dynamiclib", "-fobjc-arc", "-framework", "Foundation",
-        str(source_path), "-o", str(output),
-    ])
+    built = run(
+        [
+            "xcrun",
+            "--sdk",
+            "iphoneos",
+            "clang",
+            "-target",
+            "arm64-apple-ios26.0",
+            "-dynamiclib",
+            "-fobjc-arc",
+            "-framework",
+            "Foundation",
+            str(source_path),
+            "-o",
+            str(output),
+        ]
+    )
     if built.returncode != 0:
         raise SystemExit(f"could not build {name}:\n{built.stdout}")
 
@@ -93,9 +138,7 @@ def info(**overrides: object) -> dict:
     return {key: value for key, value in keys.items() if value is not None}
 
 
-def make_framework(
-    root: Path, name: str, library: Path, plist: dict, privacy: dict | None
-) -> Path:
+def make_framework(root: Path, name: str, library: Path, plist: dict, privacy: dict | None) -> Path:
     framework = root / name / "Fixture.framework"
     framework.mkdir(parents=True)
     shutil.copyfile(library, framework / "Fixture")
@@ -105,18 +148,79 @@ def make_framework(
     return framework
 
 
+def boot_time_names(sources: dict[str, str]) -> list[str]:
+    """Each place where these sources, a path mapped to its text, read the boot time."""
+
+    def blank(match: re.Match[str]) -> str:
+        text = match.group(0)
+        return text if text.startswith('"') else "\n" * text.count("\n")
+
+    return [
+        f"{path}:{number}: {name} needs a declared reason that no application's "
+        "privacy manifest gives; time intervals with MonotonicClock"
+        for path, text in sorted(sources.items())
+        for number, line in enumerate(COMMENT_OR_STRING.sub(blank, text).splitlines(), 1)
+        for name in BOOT_TIME_NAME.findall(line)
+    ]
+
+
+def application_sources(root: Path) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): path.read_text(encoding="utf-8")
+        for directory in APPLICATION_SOURCES
+        for path in sorted((root / directory).rglob("*"))
+        if path.suffix in SOURCE_SUFFIXES
+        and path.is_file()
+        and ".build" not in path.relative_to(root).parts
+    }
+
+
+def source_audit_failures(root: Path) -> list[str]:
+    failures = []
+    # The audit's own cases: each name in code, in a string's interpolation and
+    # in Objective-C is found, and a comment that mentions it is not.
+    for code in (
+        "let now = ProcessInfo.processInfo.systemUptime\n",
+        'print("uptime=\\(ProcessInfo.processInfo.systemUptime)")\n',
+        "double now = [[NSProcessInfo processInfo] systemUptime];\n",
+        "uint64_t now = mach_absolute_time();\n",
+        'let url = "https://example.org/*"; let now = mach_absolute_time()\n',
+    ):
+        if len(boot_time_names({"A.swift": code})) != 1:
+            failures.append(f"the source audit misses {code!r}")
+    comments = (
+        "// not `ProcessInfo.systemUptime`\n"
+        "/* mach_absolute_time\n   systemUptime */\n"
+        "let kept = 1  // mach_absolute_time\n"
+    )
+    if boot_time_names({"A.swift": comments}):
+        failures.append("the source audit reads comments as code")
+    found = boot_time_names({"A.swift": "/* one\ntwo */\nlet now = x.systemUptime\n"})
+    if len(found) != 1 or not found[0].startswith("A.swift:3: systemUptime"):
+        failures.append(f"the source audit names the wrong line: {found}")
+
+    sources = application_sources(root)
+    failures.extend(
+        f"the source audit no longer reads {name}" for name in AUDITED if name not in sources
+    )
+    failures.extend(boot_time_names(sources))
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checker", type=Path, required=True)
     options = parser.parse_args()
 
-    failures: list[str] = []
+    failures: list[str] = source_audit_failures(ROOT)
 
     def check(path: Path, *, passes: bool, expect: str = "") -> None:
         result = run([sys.executable, "-B", str(options.checker), str(path)])
         label = f"{path.parent.name}/{path.name}"
         if (result.returncode == 0) != passes:
-            failures.append(f"{label}: expected {'a pass' if passes else 'a failure'}:\n{result.stdout}")
+            failures.append(
+                f"{label}: expected {'a pass' if passes else 'a failure'}:\n{result.stdout}"
+            )
         elif expect and expect not in result.stdout:
             failures.append(f"{label}: output lacks {expect!r}:\n{result.stdout}")
 
@@ -124,8 +228,11 @@ def main() -> int:
         root = Path(directory)
         libraries = {}
         for name, source in (
-            ("clean", CLEAN), ("stat", STAT), ("statvfs", STATVFS),
-            ("uptime", UPTIME_SELECTOR), ("defaults", DEFAULTS_CLASS),
+            ("clean", CLEAN),
+            ("stat", STAT),
+            ("statvfs", STATVFS),
+            ("uptime", UPTIME_SELECTOR),
+            ("defaults", DEFAULTS_CLASS),
         ):
             libraries[name] = root / f"lib{name}.dylib"
             compile_library(root, name, source, libraries[name])
@@ -137,71 +244,149 @@ def main() -> int:
 
         # A manifest that declares each category the binary uses passes, and
         # so does one that declares more than the binary uses.
-        check(make_framework(root, "stat-ok", libraries["stat"], info(), manifest(file_time)),
-              passes=True)
-        check(make_framework(root, "statvfs-ok", libraries["statvfs"], info(), manifest(disk)),
-              passes=True)
-        check(make_framework(root, "defaults-ok", libraries["defaults"], info(), manifest(defaults)),
-              passes=True)
+        check(
+            make_framework(root, "stat-ok", libraries["stat"], info(), manifest(file_time)),
+            passes=True,
+        )
+        check(
+            make_framework(root, "statvfs-ok", libraries["statvfs"], info(), manifest(disk)),
+            passes=True,
+        )
+        check(
+            make_framework(root, "defaults-ok", libraries["defaults"], info(), manifest(defaults)),
+            passes=True,
+        )
         check(make_framework(root, "clean-ok", libraries["clean"], info(), manifest()), passes=True)
-        check(make_framework(root, "clean-extra", libraries["clean"], info(), manifest(disk)),
-              passes=True)
+        check(
+            make_framework(root, "clean-extra", libraries["clean"], info(), manifest(disk)),
+            passes=True,
+        )
 
         # A used API with no declaration, a wrong category or no manifest.
-        check(make_framework(root, "stat-undeclared", libraries["stat"], info(), manifest()),
-              passes=False, expect="symbol stat")
-        check(make_framework(root, "stat-wrong-category", libraries["stat"], info(), manifest(disk)),
-              passes=False, expect="symbol stat")
-        check(make_framework(root, "statvfs-undeclared", libraries["statvfs"], info(), manifest(file_time)),
-              passes=False, expect="symbol statvfs")
-        check(make_framework(root, "defaults-undeclared", libraries["defaults"], info(), manifest()),
-              passes=False, expect="NSUserDefaults")
-        check(make_framework(root, "no-manifest", libraries["clean"], info(), None),
-              passes=False, expect="PrivacyInfo.xcprivacy")
+        check(
+            make_framework(root, "stat-undeclared", libraries["stat"], info(), manifest()),
+            passes=False,
+            expect="symbol stat",
+        )
+        check(
+            make_framework(root, "stat-wrong-category", libraries["stat"], info(), manifest(disk)),
+            passes=False,
+            expect="symbol stat",
+        )
+        check(
+            make_framework(
+                root, "statvfs-undeclared", libraries["statvfs"], info(), manifest(file_time)
+            ),
+            passes=False,
+            expect="symbol statvfs",
+        )
+        check(
+            make_framework(root, "defaults-undeclared", libraries["defaults"], info(), manifest()),
+            passes=False,
+            expect="NSUserDefaults",
+        )
+        check(
+            make_framework(root, "no-manifest", libraries["clean"], info(), None),
+            passes=False,
+            expect="PrivacyInfo.xcprivacy",
+        )
 
         # systemUptime is an Objective-C selector: no symbol names it.
-        check(make_framework(root, "uptime-undeclared", libraries["uptime"], info(), manifest()),
-              passes=False, expect="selector systemUptime")
-        check(make_framework(root, "uptime-declared", libraries["uptime"], info(), manifest(boot)),
-              passes=True)
+        check(
+            make_framework(root, "uptime-undeclared", libraries["uptime"], info(), manifest()),
+            passes=False,
+            expect="selector systemUptime",
+        )
+        check(
+            make_framework(root, "uptime-declared", libraries["uptime"], info(), manifest(boot)),
+            passes=True,
+        )
 
         # The manifest itself: Apple's reason codes, no tracking, no data.
-        check(make_framework(root, "bad-reason", libraries["stat"], info(),
-                             manifest(("FileTimestamp", ["35F9.1"]))),
-              passes=False, expect="no reason code")
-        check(make_framework(root, "no-reason", libraries["stat"], info(),
-                             manifest(("FileTimestamp", []))),
-              passes=False, expect="declares no reason")
-        check(make_framework(root, "unknown-category", libraries["clean"], info(),
-                             manifest(("Calendar", ["C617.1"]))),
-              passes=False, expect="unknown API category")
-        check(make_framework(root, "tracking", libraries["clean"], info(), manifest(tracking=True)),
-              passes=False, expect="NSPrivacyTracking")
+        check(
+            make_framework(
+                root,
+                "bad-reason",
+                libraries["stat"],
+                info(),
+                manifest(("FileTimestamp", ["35F9.1"])),
+            ),
+            passes=False,
+            expect="no reason code",
+        )
+        check(
+            make_framework(
+                root, "no-reason", libraries["stat"], info(), manifest(("FileTimestamp", []))
+            ),
+            passes=False,
+            expect="declares no reason",
+        )
+        check(
+            make_framework(
+                root,
+                "unknown-category",
+                libraries["clean"],
+                info(),
+                manifest(("Calendar", ["C617.1"])),
+            ),
+            passes=False,
+            expect="unknown API category",
+        )
+        check(
+            make_framework(root, "tracking", libraries["clean"], info(), manifest(tracking=True)),
+            passes=False,
+            expect="NSPrivacyTracking",
+        )
         collects = manifest()
         collects["NSPrivacyCollectedDataTypes"] = [{"NSPrivacyCollectedDataType": "x"}]
-        check(make_framework(root, "collects", libraries["clean"], info(), collects),
-              passes=False, expect="NSPrivacyCollectedDataTypes")
+        check(
+            make_framework(root, "collects", libraries["clean"], info(), collects),
+            passes=False,
+            expect="NSPrivacyCollectedDataTypes",
+        )
 
         # The Info.plist of an embedded bundle: names, versions, minimum OS.
-        check(make_framework(root, "empty-version", libraries["clean"],
-                             info(CFBundleShortVersionString=""), manifest()),
-              passes=False, expect="CFBundleShortVersionString")
-        check(make_framework(root, "empty-build", libraries["clean"],
-                             info(CFBundleVersion=""), manifest()),
-              passes=False, expect="CFBundleVersion")
-        check(make_framework(root, "empty-name", libraries["clean"],
-                             info(CFBundleName=""), manifest()),
-              passes=False, expect="CFBundleName")
-        check(make_framework(root, "no-minimum", libraries["clean"],
-                             info(MinimumOSVersion=None), manifest()),
-              passes=False, expect="MinimumOSVersion")
+        check(
+            make_framework(
+                root,
+                "empty-version",
+                libraries["clean"],
+                info(CFBundleShortVersionString=""),
+                manifest(),
+            ),
+            passes=False,
+            expect="CFBundleShortVersionString",
+        )
+        check(
+            make_framework(
+                root, "empty-build", libraries["clean"], info(CFBundleVersion=""), manifest()
+            ),
+            passes=False,
+            expect="CFBundleVersion",
+        )
+        check(
+            make_framework(
+                root, "empty-name", libraries["clean"], info(CFBundleName=""), manifest()
+            ),
+            passes=False,
+            expect="CFBundleName",
+        )
+        check(
+            make_framework(
+                root, "no-minimum", libraries["clean"], info(MinimumOSVersion=None), manifest()
+            ),
+            passes=False,
+            expect="MinimumOSVersion",
+        )
 
         # An XCFramework and a directory of bundles are searched through.
         slice_root = root / "Fixture.xcframework" / "ios-arm64"
         shutil.copytree(root / "stat-ok" / "Fixture.framework", slice_root / "Fixture.framework")
         check(root / "Fixture.xcframework", passes=True, expect="checked 1 bundle")
-        shutil.copyfile(root / "stat-undeclared" / "Fixture.framework" / "PrivacyInfo.xcprivacy",
-                        slice_root / "Fixture.framework" / "PrivacyInfo.xcprivacy")
+        shutil.copyfile(
+            root / "stat-undeclared" / "Fixture.framework" / "PrivacyInfo.xcprivacy",
+            slice_root / "Fixture.framework" / "PrivacyInfo.xcprivacy",
+        )
         check(root / "Fixture.xcframework", passes=False, expect="symbol stat")
 
         # An application bundle is checked like a framework, nested ones too.
@@ -211,7 +396,9 @@ def main() -> int:
         (app / "Info.plist").write_bytes(plistlib.dumps(info(CFBundlePackageType="APPL")))
         (app / "PrivacyInfo.xcprivacy").write_bytes(plistlib.dumps(manifest()))
         (app / "Frameworks").mkdir()
-        shutil.copytree(root / "stat-ok" / "Fixture.framework", app / "Frameworks" / "Fixture.framework")
+        shutil.copytree(
+            root / "stat-ok" / "Fixture.framework", app / "Frameworks" / "Fixture.framework"
+        )
         check(app, passes=True, expect="checked 2 bundle")
         (app / "Frameworks" / "Fixture.framework" / "PrivacyInfo.xcprivacy").unlink()
         check(app, passes=False, expect="PrivacyInfo.xcprivacy")

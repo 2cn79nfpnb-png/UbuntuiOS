@@ -6,21 +6,27 @@ older make) take the camera's orientation from ``CameraInfo.orientation`` and tu
 handed by it. The probe is that application's shape: the camera id comes from the intent (default 1, the front
 camera), it opens the camera, writes ``info.txt`` (orientation, facing, preview size and format), starts a preview
 into a dummy SurfaceTexture and writes each preview frame, as the NV21 bytes the application receives, to
-``frame.nv21`` (through a temporary name, so a reader never sees half a frame). Java of this shape:
+``frame.nv21`` (through a temporary name, so a reader never sees half a frame). The camera and its texture stay
+in static fields: the camera stays open for as long as the process lives, where a local reference would let the
+collector close it a few frames later. Java of this shape:
 
     public class Probe extends Activity implements Camera.PreviewCallback {
+        public static Camera held;
+        public static SurfaceTexture texture;
         protected void onCreate(Bundle b) {
             super.onCreate(b);
             int id = getIntent().getIntExtra("camera", 1);
             Camera.CameraInfo info = new Camera.CameraInfo();
             Camera.getCameraInfo(id, info);
             Camera camera = Camera.open(id);
+            held = camera;
             Camera.Parameters p = camera.getParameters();
             Camera.Size s = p.getPreviewSize();
             String t = "orientation=" + info.orientation + " facing=" + info.facing + " preview=" + s.width + "x"
                 + s.height + " format=" + p.getPreviewFormat() + " camera=" + id + "\\n";
             FileOutputStream out = openFileOutput("info.txt", 0); out.write(t.getBytes()); out.close();
-            camera.setPreviewTexture(new SurfaceTexture(7));
+            texture = new SurfaceTexture(7);
+            camera.setPreviewTexture(texture);
             camera.setPreviewCallback(this);
             camera.startPreview();
         }
@@ -63,10 +69,22 @@ CALLBACK = "Landroid/hardware/Camera$PreviewCallback;"
 SURFACE_TEXTURE = "Landroid/graphics/SurfaceTexture;"
 
 NO_INDEX = 0xFFFFFFFF
-ACC_PUBLIC, ACC_PROTECTED, ACC_CONSTRUCTOR = 0x1, 0x4, 0x10000
-TYPE_HEADER, TYPE_STRING_ID, TYPE_TYPE_ID, TYPE_PROTO_ID, TYPE_FIELD_ID = 0x0000, 0x0001, 0x0002, 0x0003, 0x0004
+ACC_PUBLIC, ACC_PROTECTED, ACC_STATIC, ACC_CONSTRUCTOR = 0x1, 0x4, 0x8, 0x10000
+TYPE_HEADER, TYPE_STRING_ID, TYPE_TYPE_ID, TYPE_PROTO_ID, TYPE_FIELD_ID = (
+    0x0000,
+    0x0001,
+    0x0002,
+    0x0003,
+    0x0004,
+)
 TYPE_METHOD_ID, TYPE_CLASS_DEF = 0x0005, 0x0006
-TYPE_MAP_LIST, TYPE_TYPE_LIST, TYPE_CLASS_DATA, TYPE_CODE, TYPE_STRING_DATA = 0x1000, 0x1001, 0x2000, 0x2001, 0x2002
+TYPE_MAP_LIST, TYPE_TYPE_LIST, TYPE_CLASS_DATA, TYPE_CODE, TYPE_STRING_DATA = (
+    0x1000,
+    0x1001,
+    0x2000,
+    0x2001,
+    0x2002,
+)
 
 
 def descriptor(class_name: str) -> str:
@@ -96,8 +114,15 @@ def shorty(return_type: str, parameters: tuple[str, ...]) -> str:
 
 
 class Method:
-    def __init__(self, owner: str, name: str, return_type: str, parameters: tuple[str, ...] = ()) -> None:
-        self.owner, self.name, self.return_type, self.parameters = owner, name, return_type, parameters
+    def __init__(
+        self, owner: str, name: str, return_type: str, parameters: tuple[str, ...] = ()
+    ) -> None:
+        self.owner, self.name, self.return_type, self.parameters = (
+            owner,
+            name,
+            return_type,
+            parameters,
+        )
 
     def key(self) -> tuple:
         return ("method", self.owner, self.name, self.return_type, self.parameters)
@@ -128,7 +153,9 @@ class Pools:
         self.strings.add(name)
         return name
 
-    def method(self, owner: str, name: str, return_type: str, parameters: tuple[str, ...] = ()) -> Method:
+    def method(
+        self, owner: str, name: str, return_type: str, parameters: tuple[str, ...] = ()
+    ) -> Method:
         method = Method(owner, name, return_type, parameters)
         self.methods[method.key()] = method
         for item in (owner, return_type, *parameters):
@@ -151,16 +178,30 @@ class Pools:
         self.sorted_types = sorted(self.types, key=lambda name: self.string_index[name])
         self.type_index = {name: number for number, name in enumerate(self.sorted_types)}
         self.sorted_protos = sorted(
-            self.protos, key=lambda item: (self.type_index[item[0]], [self.type_index[name] for name in item[1]]))
+            self.protos,
+            key=lambda item: (
+                self.type_index[item[0]],
+                [self.type_index[name] for name in item[1]],
+            ),
+        )
         self.proto_index = {item: number for number, item in enumerate(self.sorted_protos)}
         self.sorted_fields = sorted(
             self.fields.values(),
-            key=lambda f: (self.type_index[f.owner], self.string_index[f.name], self.type_index[f.kind]))
+            key=lambda f: (
+                self.type_index[f.owner],
+                self.string_index[f.name],
+                self.type_index[f.kind],
+            ),
+        )
         self.field_index = {f.key(): number for number, f in enumerate(self.sorted_fields)}
         self.sorted_methods = sorted(
             self.methods.values(),
-            key=lambda m: (self.type_index[m.owner], self.string_index[m.name],
-                           self.proto_index[(m.return_type, m.parameters)]))
+            key=lambda m: (
+                self.type_index[m.owner],
+                self.string_index[m.name],
+                self.proto_index[(m.return_type, m.parameters)],
+            ),
+        )
         self.method_index = {m.key(): number for number, m in enumerate(self.sorted_methods)}
 
 
@@ -181,6 +222,7 @@ OPCODES = {
     "move-result": (0x0A, "11x"),
     "move-result-object": (0x0C, "11x"),
     "iget": (0x52, "22c-field"),
+    "sput-object": (0x69, "21c-field"),
     "invoke-virtual": (0x6E, "35c"),
     "invoke-super": (0x6F, "35c"),
     "invoke-direct": (0x70, "35c"),
@@ -207,6 +249,8 @@ def assemble(code: Code, pools: Pools) -> bytes:
             units += [operands[0] << 8 | opcode, index]
         elif form == "21c-type":
             units += [operands[0] << 8 | opcode, pools.type_index[operands[1]]]
+        elif form == "21c-field":
+            units += [operands[0] << 8 | opcode, pools.field_index[operands[1].key()]]
         elif form == "22c-field":
             destination, objekt, field = operands
             assert destination < 16 and objekt < 16
@@ -215,8 +259,11 @@ def assemble(code: Code, pools: Pools) -> bytes:
             method, registers = operands[0], list(operands[1:])
             assert len(registers) <= 5 and all(register < 16 for register in registers)
             padded = registers + [0] * (5 - len(registers))
-            units += [len(registers) << 12 | padded[4] << 8 | opcode, pools.method_index[method.key()],
-                      padded[3] << 12 | padded[2] << 8 | padded[1] << 4 | padded[0]]
+            units += [
+                len(registers) << 12 | padded[4] << 8 | opcode,
+                pools.method_index[method.key()],
+                padded[3] << 12 | padded[2] << 8 | padded[1] << 4 | padded[0],
+            ]
         else:
             raise ValueError(form)
     body = struct.pack(f"<{len(units)}H", *units)
@@ -260,6 +307,8 @@ def build_dex() -> bytes:
     facing = pools.field(CAMERA_INFO, "facing", "I")
     width = pools.field(SIZE, "width", "I")
     height = pools.field(SIZE, "height", "I")
+    held = pools.field(owner, "held", CAMERA)
+    texture = pools.field(owner, "texture", SURFACE_TEXTURE)
     labels = ("orientation=", " facing=", " preview=", "x", " format=", " camera=", "\n")
     for text in ("camera", "info.txt", "frame.tmp", "frame.nv21", *labels):
         pools.string(text)
@@ -282,6 +331,7 @@ def build_dex() -> bytes:
     create.op("invoke-static", camera_info, 0, 1)
     create.op("invoke-static", camera_open, 0)
     create.op("move-result-object", 2)
+    create.op("sput-object", 2, held)
     create.op("invoke-virtual", parameters, 2)
     create.op("move-result-object", 3)
     create.op("invoke-virtual", preview_size, 3)
@@ -328,6 +378,7 @@ def build_dex() -> bytes:
     create.op("new-instance", 6, SURFACE_TEXTURE)
     create.op("const/4", 7, 7)
     create.op("invoke-direct", texture_init, 6, 7)
+    create.op("sput-object", 6, texture)
     create.op("invoke-virtual", preview_texture, 2, 6)
     create.op("invoke-virtual", preview_callback, 2, 8)
     create.op("invoke-virtual", start_preview, 2)
@@ -352,8 +403,12 @@ def build_dex() -> bytes:
 
     pools.finish()
     counts = {
-        "string": len(pools.sorted_strings), "type": len(pools.sorted_types), "proto": len(pools.sorted_protos),
-        "field": len(pools.sorted_fields), "method": len(pools.sorted_methods)}
+        "string": len(pools.sorted_strings),
+        "type": len(pools.sorted_types),
+        "proto": len(pools.sorted_protos),
+        "field": len(pools.sorted_fields),
+        "method": len(pools.sorted_methods),
+    }
     header_size = 0x70
     string_ids_off = header_size
     type_ids_off = string_ids_off + 4 * counts["string"]
@@ -381,7 +436,8 @@ def build_dex() -> bytes:
         align(4)
         list_offsets[parameters_] = data_off + len(data)
         data += struct.pack("<I", len(parameters_)) + b"".join(
-            struct.pack("<H", pools.type_index[item]) for item in parameters_)
+            struct.pack("<H", pools.type_index[item]) for item in parameters_
+        )
     sections.append((TYPE_TYPE_LIST, len(list_offsets), first))
 
     offsets = {}
@@ -401,10 +457,23 @@ def build_dex() -> bytes:
     sections.append((TYPE_STRING_DATA, counts["string"], string_first))
 
     class_data_offset = data_off + len(data)
-    virtuals = sorted(((pools.method_index[on_create.key()], ACC_PROTECTED, offsets["create"]),
-                       (pools.method_index[on_frame.key()], ACC_PUBLIC, offsets["frame"])))
-    data += uleb128(0) + uleb128(0) + uleb128(1) + uleb128(len(virtuals))
-    data += uleb128(pools.method_index[init.key()]) + uleb128(ACC_PUBLIC | ACC_CONSTRUCTOR) + uleb128(offsets["init"])
+    virtuals = sorted(
+        (
+            (pools.method_index[on_create.key()], ACC_PROTECTED, offsets["create"]),
+            (pools.method_index[on_frame.key()], ACC_PUBLIC, offsets["frame"]),
+        )
+    )
+    statics = sorted(pools.field_index[field.key()] for field in (held, texture))
+    data += uleb128(len(statics)) + uleb128(0) + uleb128(1) + uleb128(len(virtuals))
+    previous = 0
+    for index in statics:
+        data += uleb128(index - previous) + uleb128(ACC_PUBLIC | ACC_STATIC)
+        previous = index
+    data += (
+        uleb128(pools.method_index[init.key()])
+        + uleb128(ACC_PUBLIC | ACC_CONSTRUCTOR)
+        + uleb128(offsets["init"])
+    )
     previous = 0
     for index, flags, offset in virtuals:
         data += uleb128(index - previous) + uleb128(flags) + uleb128(offset)
@@ -413,13 +482,21 @@ def build_dex() -> bytes:
 
     align(4)
     map_offset = data_off + len(data)
-    entries = [(TYPE_HEADER, 1, 0), (TYPE_STRING_ID, counts["string"], string_ids_off),
-               (TYPE_TYPE_ID, counts["type"], type_ids_off), (TYPE_PROTO_ID, counts["proto"], proto_ids_off),
-               (TYPE_FIELD_ID, counts["field"], field_ids_off), (TYPE_METHOD_ID, counts["method"], method_ids_off),
-               (TYPE_CLASS_DEF, 1, class_defs_off), *sections, (TYPE_MAP_LIST, 1, map_offset)]
+    entries = [
+        (TYPE_HEADER, 1, 0),
+        (TYPE_STRING_ID, counts["string"], string_ids_off),
+        (TYPE_TYPE_ID, counts["type"], type_ids_off),
+        (TYPE_PROTO_ID, counts["proto"], proto_ids_off),
+        (TYPE_FIELD_ID, counts["field"], field_ids_off),
+        (TYPE_METHOD_ID, counts["method"], method_ids_off),
+        (TYPE_CLASS_DEF, 1, class_defs_off),
+        *sections,
+        (TYPE_MAP_LIST, 1, map_offset),
+    ]
     entries.sort(key=lambda entry: entry[2])
     data += struct.pack("<I", len(entries)) + b"".join(
-        struct.pack("<HHII", kind, 0, count, offset) for kind, count, offset in entries)
+        struct.pack("<HHII", kind, 0, count, offset) for kind, count, offset in entries
+    )
 
     tables = bytearray()
     for offset in string_offsets:
@@ -427,25 +504,50 @@ def build_dex() -> bytes:
     for item in pools.sorted_types:
         tables += struct.pack("<I", pools.string_index[item])
     for return_type, parameters_ in pools.sorted_protos:
-        tables += struct.pack("<III", pools.string_index[shorty(return_type, parameters_)],
-                              pools.type_index[return_type], list_offsets.get(parameters_, 0))
+        tables += struct.pack(
+            "<III",
+            pools.string_index[shorty(return_type, parameters_)],
+            pools.type_index[return_type],
+            list_offsets.get(parameters_, 0),
+        )
     for field in pools.sorted_fields:
-        tables += struct.pack("<HHI", pools.type_index[field.owner], pools.type_index[field.kind],
-                              pools.string_index[field.name])
+        tables += struct.pack(
+            "<HHI",
+            pools.type_index[field.owner],
+            pools.type_index[field.kind],
+            pools.string_index[field.name],
+        )
     for method in pools.sorted_methods:
-        tables += struct.pack("<HHI", pools.type_index[method.owner],
-                              pools.proto_index[(method.return_type, method.parameters)],
-                              pools.string_index[method.name])
-    tables += struct.pack("<IIIIIIII", pools.type_index[owner], ACC_PUBLIC, pools.type_index[ACTIVITY],
-                          list_offsets[(CALLBACK,)], NO_INDEX, 0, class_data_offset, 0)
+        tables += struct.pack(
+            "<HHI",
+            pools.type_index[method.owner],
+            pools.proto_index[(method.return_type, method.parameters)],
+            pools.string_index[method.name],
+        )
+    tables += struct.pack(
+        "<IIIIIIII",
+        pools.type_index[owner],
+        ACC_PUBLIC,
+        pools.type_index[ACTIVITY],
+        list_offsets[(CALLBACK,)],
+        NO_INDEX,
+        0,
+        class_data_offset,
+        0,
+    )
 
     total = data_off + len(data)
     header = bytearray(b"dex\n035\0" + bytes(24))
     header += struct.pack("<IIIII", total, header_size, 0x12345678, 0, 0)
     header += struct.pack("<I", map_offset)
-    for count, offset in ((counts["string"], string_ids_off), (counts["type"], type_ids_off),
-                          (counts["proto"], proto_ids_off), (counts["field"], field_ids_off),
-                          (counts["method"], method_ids_off), (1, class_defs_off)):
+    for count, offset in (
+        (counts["string"], string_ids_off),
+        (counts["type"], type_ids_off),
+        (counts["proto"], proto_ids_off),
+        (counts["field"], field_ids_off),
+        (counts["method"], method_ids_off),
+        (1, class_defs_off),
+    ):
         header += struct.pack("<II", count, offset)
     header += struct.pack("<II", len(data), data_off)
     assert len(header) == header_size, len(header)
@@ -467,11 +569,24 @@ def build_probe_apk(destination: pathlib.Path) -> pathlib.Path:
     attributes["configChanges"] = 0x0101001F
     attributes = dict(sorted(attributes.items(), key=lambda item: item[1]))
     Element = binary_xml.Element
-    tree = Element("manifest", (("package", PACKAGE), ("versionCode", 1)), (
-        Element("uses-sdk", (("minSdkVersion", 29), ("targetSdkVersion", 29))),
-        Element("uses-permission", (("name", "android.permission.CAMERA"),)),
-        Element("application", (("label", "Camera Probe"), ("debuggable", True)), (
-            Element("activity", (("name", CLASS_NAME), ("exported", True), ("configChanges", 0xFA0))),
-        )),
-    ))
-    return binary_xml.build_apk(destination, None, tree, {"classes.dex": build_dex()}, attributes=attributes)
+    tree = Element(
+        "manifest",
+        (("package", PACKAGE), ("versionCode", 1)),
+        (
+            Element("uses-sdk", (("minSdkVersion", 29), ("targetSdkVersion", 29))),
+            Element("uses-permission", (("name", "android.permission.CAMERA"),)),
+            Element(
+                "application",
+                (("label", "Camera Probe"), ("debuggable", True)),
+                (
+                    Element(
+                        "activity",
+                        (("name", CLASS_NAME), ("exported", True), ("configChanges", 0xFA0)),
+                    ),
+                ),
+            ),
+        ),
+    )
+    return binary_xml.build_apk(
+        destination, None, tree, {"classes.dex": build_dex()}, attributes=attributes
+    )

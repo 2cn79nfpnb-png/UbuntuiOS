@@ -35,58 +35,90 @@ struct GraphicsNoticeBanner: View {
         .padding(.horizontal, 24)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("graphics-notice")
-        // It appears over the guest unasked; VoiceOver says so without
-        // moving from where the person is.
-        .onAppear { VoiceOver.announce("\(GraphicsNotice.title). \(GraphicsNotice.detail)") }
+        .turnedSlot(.graphics)
+        .announcedNotice("\(GraphicsNotice.title). \(GraphicsNotice.detail)")
     }
 }
 
 /// The banners over the top of the session when the model has a notice to
-/// show: iOS denying Andarium the network, the guest's graphics memory, Android
-/// keeping to the safe area, the lowered frame rate, the camera (paused for
-/// other apps sharing the screen, or off when the guest opens it) and the
-/// location (Android asked for it while Location is off, and the confirmation
-/// after Turn On), one below the other in that order, below the statistics
-/// capsule when that is up. The stack is one column at the
-/// top, each banner as wide as its words, clear of the side keys and the
-/// capsule.
+/// show: the card that offers a copy made on this device, iOS denying
+/// Andarium the network, the guest's graphics memory, Android keeping to the
+/// safe area, the lowered frame rate, the camera (paused for other apps
+/// sharing the screen, or off when the guest opens it) and the location
+/// (Android asked for it while Location is off, and the confirmation after
+/// Turn On) and the clipboard (a paste that could not be made, the Paste
+/// control's text sent), one below the other in that order, below the
+/// statistics capsule when that is up. The stack is one column at the top,
+/// each banner as wide as its words, clear of the side keys and the capsule.
 ///
 /// The column is plain while it fits the room it is given, so a tap beside the
 /// banners reaches the guest. When the notices are together taller than the
 /// room (a short window), it scrolls instead, wider than the banners and
 /// taller than the room only by the room their shadow needs, so every Dismiss
-/// can be reached and the side keys stay tappable.
+/// can be reached and the side keys stay tappable. The Paste card stands above
+/// the column and never scrolls: iOS refuses a Paste control that is partly
+/// clipped.
 struct SessionNoticesOverlay: View {
     @Environment(AppModel.self) private var model
     @Environment(\.heatQuestionPatience) private var patience
     @Environment(\.alertIsUp) private var alertIsUp
+    @Environment(\.androidTurn) private var turn
 
     var body: some View {
         let denial = model.networkDenialShowing
-        let opening = model.androidApps.open.pending.flatMap { $0.stage == .opening || $0.stage == .launching ? $0.request : nil }
-        let failure = model.androidApps.open.banner
-        let showing = denial != nil || model.graphicsNotice.isShowing || model.edgesNoticeShowing
-            || model.thermalNotice.isShowing || model.cameraNoticeShowing || opening != nil || failure != nil
-            || model.locationBanner != nil || model.locationConfirmationShowing
-        NoticeColumn {
-            column(denial: denial, opening: opening, failure: failure)
+        let opening = model.androidApps.open.pending.flatMap {
+            $0.stage == .opening || $0.stage == .launching ? $0.request : nil
         }
-        .padding(.top, showing ? StatsPlacement.noticeTop(statsShowing: model.session.showStats, lift: model.hudLift) : 0)
+        let failure = model.androidApps.open.banner
+        let showing = model.noticesShowing
+        VStack(spacing: StatsPlacement.noticeGap) {
+            // Android's sensor asks, or a scan could not be answered: first, over everything else.
+            FaceIDPromptSlot()
+            // The Paste card neither moves nor fades while it can be tapped: iOS asks the person for permission
+            // when a tap lands on a control that does. So it is above the column, where no later notice pushes it
+            // and no scroll view clips it, it comes and goes with no transition, and it draws over a notice that
+            // slides in or out below it. Each offer draws a fresh control (`ClipboardOffer.swift`).
+            if let offer = model.clipboardOffer, let paste = model.clipboardPaste,
+                TurnedViews.pasteCardTurns || turn == .upright
+            {
+                ClipboardOfferBanner(paste: paste, close: { model.endClipboardOffer() })
+                    .id(offer.id)
+                    .transaction { $0.animation = nil }
+                    .transition(.identity)
+                    .zIndex(1)
+            }
+            NoticeColumn {
+                column(denial: denial, opening: opening, failure: failure)
+            }
+        }
+        .padding(
+            .top,
+            showing
+                ? TurnedHudPlacement.noticeTop(
+                    turn: turn, statsShowing: model.session.showStats, lift: model.hudLift(turn: turn)) : 0
+        )
         .animation(.easeInOut(duration: 0.2), value: denial)
         .animation(.easeInOut(duration: 0.2), value: model.graphicsNotice.isShowing)
         .animation(.easeInOut(duration: 0.2), value: model.edgesNoticeShowing)
+        .animation(.easeInOut(duration: 0.2), value: model.guideButtonNoticeShowing)
         .animation(.easeInOut(duration: 0.2), value: model.thermalNotice.isShowing)
         .animation(.easeInOut(duration: 0.2), value: model.cameraNoticeKind)
         .animation(.easeInOut(duration: 0.2), value: model.locationBanner)
         .animation(.easeInOut(duration: 0.2), value: model.locationConfirmationShowing)
+        .animation(.easeInOut(duration: 0.2), value: model.clipboardNotice)
+        .animation(.easeInOut(duration: 0.2), value: model.clipboardSettingsNotice)
+        .animation(.easeInOut(duration: 0.25), value: model.faceID.request?.id)
+        .animation(.easeInOut(duration: 0.25), value: model.faceID.failure)
         .animation(.easeInOut(duration: 0.2), value: opening)
         .animation(.easeInOut(duration: 0.2), value: failure)
         // The thermal notice's words ask before the frame rate limit goes. The
         // alert is the overlay's, not the notice's, so a notice that changes
         // its layout does not take it down.
-        .alert(HeatLimitAlert.title, isPresented: Binding(
-            get: { model.askingToTurnOffHeatLimit },
-            set: { if !$0 { model.cancelTurnOffHeatLimit() } })
+        .alert(
+            HeatLimitAlert.title,
+            isPresented: Binding(
+                get: { model.askingToTurnOffHeatLimit },
+                set: { if !$0 { model.cancelTurnOffHeatLimit() } })
         ) {
             Button(HeatLimitAlert.turnOff, role: .destructive) { model.confirmTurnOffHeatLimit() }
             Button("Cancel", role: .cancel) { model.cancelTurnOffHeatLimit() }
@@ -116,8 +148,9 @@ struct SessionNoticesOverlay: View {
             if let failure {
                 AppOpenFailureBanner(
                     banner: failure, retry: { model.retryAndroidAppOpen() },
-                    dismiss: { model.dismissAndroidAppBanner() })
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    dismiss: { model.dismissAndroidAppBanner() }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             if let denial {
                 NetworkNoticeBanner(
@@ -133,6 +166,13 @@ struct SessionNoticesOverlay: View {
             if let kind = model.edgesNoticeKind {
                 EdgesNoticeBanner(kind: kind) { model.dismissEdgesNotice() }
                     .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if let notice = model.guideButtonNotice, notice.isShowing {
+                GuideButtonNoticeBanner(
+                    openSettings: { notice.openSettings() }, dismiss: { notice.dismiss() }
+                )
+                .onAppear { notice.shown() }
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
             if model.thermalNotice.isShowing {
                 ThermalNoticeBanner(
@@ -156,6 +196,18 @@ struct SessionNoticesOverlay: View {
                 LocationOnBanner()
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
+            if let kind = model.clipboardSettingsNotice {
+                ClipboardSettingsNoticeBanner(
+                    kind: kind,
+                    openSettings: { model.openSettingsFromClipboardNotice() },
+                    notNow: { model.dismissClipboardSettingsNotice() }
+                )
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+            if let kind = model.clipboardNotice {
+                ClipboardNoticeBanner(kind: kind)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
     }
 }
@@ -164,7 +216,9 @@ struct SessionNoticesOverlay: View {
 enum HeatLimitAlert {
     static let title = String(localized: "Turn off the frame rate limit?")
     static let message = String(
-        localized: "This device gets hotter, the battery drains faster, and iOS may close Andarium. You can turn it back on in Settings › Performance.")
+        localized:
+            "This device gets hotter, the battery drains faster, and iOS may close Andarium. You can turn it back on in Settings › Performance."
+    )
     static let turnOff = String(localized: "Turn Off")
 }
 

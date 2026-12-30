@@ -32,6 +32,39 @@ TARGET_BOOTLOADER_BOARD_NAME := andarium
 # Cuttlefish values from the vendor partition's.
 TARGET_ODM_PROP += device/kernarium/andarium/config/odm.prop
 
+# The inherited Cuttlefish phone configuration names a product and a vendor
+# property file, which hold the Bluetooth profiles and the Bluetooth audio
+# offload and nothing else. Of them, bluetooth.profile.asha.central.enabled
+# and bluetooth.profile.hap.client.enabled make SystemUI offer the Hearing
+# devices tile, whose dialog ends SystemUI on a product without a Bluetooth
+# adapter, and a product with no Bluetooth has neither file. The product
+# makefile cannot clear them: the inherited makefile that names them is read
+# after it, and the board configuration after that.
+TARGET_PRODUCT_PROP :=
+TARGET_VENDOR_PROP :=
+
+# The 64-bit native code targets ARMv8.2-A with the dot product: the inherited
+# armv8-a makes the compiler lock and swap with load-exclusive and
+# store-exclusive pairs, where the virtual CPU executes the LSE atomics
+# natively. Nothing else is added by the compiler's own choice: the target
+# also admits the LOR (LDLAR, STLLR) and DPB (DC CVAP) encodings, which the
+# guest neither implements nor advertises, and compilers do not emit them on
+# their own (hand-written code gates DC CVAP on a hardware capability the guest
+# clears). The CPU variant stays the inherited cortex-a53, named here so that a
+# change of the parent board does not move it: every variant that has LSE for
+# ART also has half-precision arithmetic, which the engines run natively only
+# when the host has it (the guest then advertises FPHP and ASIMDHP) and which
+# the AOT rewriter steps out on, and the native compiler flags follow the
+# variant (cortex-a55 would add -mcpu=cortex-a55 and the half-precision, RCPC
+# and RAS features of that core). ART's compiler (dex2oat for the boot image
+# and the preopted code, the on-device compiler and the runtime's JIT) is told
+# the same through an explicit feature list, which the build/make topic of
+# route p0002 reads from this variable; it reaches the dexpreopt config and the
+# vendor property dalvik.vm.isa.arm64.features. The 32-bit side keeps "default".
+TARGET_ARCH_VARIANT := armv8-2a-dotprod
+TARGET_CPU_VARIANT := cortex-a53
+BOARD_DEX2OAT_TARGET_INSTRUCTION_SET_FEATURES := lse,dotprod
+
 # 32-bit applications run beside the 64-bit ones. The second architecture is
 # ARMv8-A AArch32 built as the softfp armeabi-v7a ABI, with armeabi as the
 # fallback for older native applications. The parent board is 64-bit only; the
@@ -88,13 +121,20 @@ BOARD_VENDOR_SEPOLICY_DIRS := $(filter-out \
 
 BOARD_VENDOR_SEPOLICY_DIRS += device/kernarium/andarium/sepolicy/vendor
 
-# One image serves devices with and without haptics, and Android learns which at
-# boot from the ODM SKU (ro.boot.product.hardware.sku, which Build.ODM_SKU also
-# reads). Only the "haptics" SKU has an ODM manifest, and its one fragment
-# declares the vibrator HAL (overlay/vibrator). The product and its parents set
-# no ODM_MANIFEST_FILES, so the fragment is that manifest's whole content.
-ODM_MANIFEST_SKUS := haptics
+# One image serves devices with and without haptics and with and without a
+# fingerprint sensor, and Android learns which at boot from the ODM SKU
+# (ro.boot.product.hardware.sku, which Build.ODM_SKU also reads). A SKU's
+# manifest replaces the base ODM manifest, and the product and its parents set
+# no ODM_MANIFEST_FILES, so a SKU's fragments are its manifest's whole content:
+# "haptics" declares the vibrator HAL (overlay/vibrator), "biometric" declares
+# the fingerprint HAL (overlay/biometric), and "haptics_biometric" both. A boot
+# with none of them declares neither.
+ODM_MANIFEST_SKUS := haptics biometric haptics_biometric
 ODM_MANIFEST_HAPTICS_FILES := device/kernarium/andarium/vibrator/manifest_haptics.xml
+ODM_MANIFEST_BIOMETRIC_FILES := device/kernarium/andarium/biometric/manifest_biometric.xml
+ODM_MANIFEST_HAPTICS_BIOMETRIC_FILES := \
+    device/kernarium/andarium/vibrator/manifest_haptics.xml \
+    device/kernarium/andarium/biometric/manifest_biometric.xml
 # The Wi-Fi interface is virt_wifi, a station only: the kernel gives it no
 # access-point or peer-to-peer interface type. The inherited board offers
 # station, access point and peer-to-peer interfaces and a second station, which

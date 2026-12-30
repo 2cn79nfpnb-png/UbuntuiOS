@@ -95,6 +95,24 @@ struct FormatsTests {
         #expect(Formats.gibibytes(mib: 4096) == "4")
     }
 
+    /// What a person reads takes the separator of the application's language,
+    /// with Latin digits and the same units.
+    @Test(arguments: [("ru", ","), ("de", ","), ("en", "."), ("ar", "."), ("ja", ".")])
+    func aFractionTakesTheSeparatorOfTheApplicationsLanguage(language: String, separator: String) {
+        #expect(Formats.size(mib: 1280, in: language) == "1\(separator)25 GiB")
+        #expect(Formats.size(bytes: bytes(gib: 2.5), in: language) == "2\(separator)5 GiB")
+        #expect(Formats.size(bytes: bytes(gib: 1.82 * 1024), in: language) == "1\(separator)82 TiB")
+        #expect(Formats.size(gib: 8, in: language) == "8 GiB")
+        #expect(Formats.size(bytes: bytes(mib: 1023.6), in: language) == "1 GiB")
+        #expect(Formats.gibibytes(mib: 512, in: language) == "0\(separator)5")
+    }
+
+    @Test func aLogOrAReportKeepsThePoint() {
+        #expect(Formats.size(mib: 1280, in: nil) == "1.25 GiB")
+        #expect(Formats.size(bytes: bytes(gib: 2.5), in: nil) == "2.5 GiB")
+        #expect(Formats.gibibytes(mib: 512, in: nil) == "0.5")
+    }
+
     @Test func elapsedTimePadsSeconds() {
         #expect(Formats.elapsed(0) == "0:00")
         #expect(Formats.elapsed(74) == "1:14")
@@ -911,6 +929,30 @@ struct MemoryPolicyTests {
         // minimum wins.
         let small = host(MemoryPolicy(maximumsMiB: [960]), processors: 1)
         #expect(Guest(cores: 1, memoryMiB: 512, capacityGiB: 8).memoryWithinBound(on: small).memoryMiB == 960)
+    }
+
+    /// A guest saved at what the small address space once offered (up to 1984
+    /// MiB) comes down to the cap at its next start, on the path the
+    /// application loads it by and at every vCPU count; one at the cap or under
+    /// a lesser bound keeps its size. The bound is the loader's alone and
+    /// takes no engine, so the interpreter and the JIT start the same size.
+    @Test func aGuestSavedAboveTheSmallSpacesCapIsLoweredAtItsNextStart() {
+        let capped = MemoryPolicy(maximumsMiB: Array(repeating: 1536, count: 6))
+        let device = host(capped, processors: 6)
+        for cores in 1...6 {
+            for stored in [1600, 1792, 1984, 2048, 4096, 9152] {
+                let saved = Guest(cores: cores, memoryMiB: stored, capacityGiB: 8)
+                let loaded = LaunchOverrides().applied(to: saved, on: device)
+                #expect(loaded.memoryMiB == 1536, "\(stored) MiB at \(cores) vCPUs")
+                #expect(loaded.cores == cores && loaded.capacityGiB == 8)
+            }
+            let atTheCap = Guest(cores: cores, memoryMiB: 1536, capacityGiB: 8)
+            #expect(LaunchOverrides().applied(to: atTheCap, on: device).memoryMiB == 1536)
+        }
+        // A bound the limit already put below the cap stays the bound.
+        let lesser = host(MemoryPolicy(maximumsMiB: [1472, 960]), processors: 2)
+        #expect(Guest(cores: 1, memoryMiB: 1984, capacityGiB: 8).memoryWithinBound(on: lesser).memoryMiB == 1472)
+        #expect(Guest(cores: 2, memoryMiB: 1984, capacityGiB: 8).memoryWithinBound(on: lesser).memoryMiB == 960)
     }
 
     /// A guest stored by an earlier version below the minimum is raised when

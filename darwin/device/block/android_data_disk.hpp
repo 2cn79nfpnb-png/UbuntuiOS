@@ -3,15 +3,20 @@
 #define UML_DEVICE_BLOCK_ANDROID_DATA_DISK_HPP
 
 #include "android_layout.hpp"
+#include "sparse_gpt_disk.hpp"
 
 #include <cstdint>
 #include <filesystem>
+#include <stdexcept>
+#include <string>
 
 /* The writable disk of one Android guest instance: a sparse GPT file that the
  * host creates from the release layout's data disk template and only ever
  * grows. It holds `misc` (the bootloader message), `metadata` and `userdata`;
  * the guest formats the last two itself on first boot, so the host writes no
- * filesystem and a new disk costs only its partition tables. */
+ * filesystem and a new disk costs only its partition tables. The writer is the
+ * one every sparse GPT disk shares (sparse_gpt_disk.hpp); this file states
+ * what the Android disk is. */
 namespace uml::android {
 
 enum class DataDiskChange { none, created, grown };
@@ -19,6 +24,23 @@ enum class DataDiskChange { none, created, grown };
 struct PreparedDataDisk {
 	DataDiskChange change;
 	std::uint32_t capacityGiB;
+};
+
+/* Why prepareDataDisk could not bring the disk to the requested capacity: the
+ * host is out of space or storage quota, or the disk cannot be used as it is
+ * (damaged, in use, or not to be grown on this volume). */
+enum class DataDiskFailure { noSpace, unusable };
+
+class DataDiskError final : public std::runtime_error {
+public:
+	DataDiskError(DataDiskFailure failure, const std::string &what)
+		: std::runtime_error(what), failure_(failure)
+	{
+	}
+	[[nodiscard]] DataDiskFailure failure() const noexcept { return failure_; }
+
+private:
+	DataDiskFailure failure_;
 };
 
 /* Checks `path`: a regular file, not a link, readable and writable by this
@@ -50,7 +72,9 @@ void growDataDisk(const Layout &layout, const std::filesystem::path &path,
  * when `gib` exceeds its capacity, and leaves it when `gib` is 0 or does not
  * exceed it, returning its own capacity. A data disk never shrinks, and a
  * smaller request is no error, so a caller whose record lags a disk that
- * already grew still starts. */
+ * already grew still starts. Throws std::invalid_argument for a path a UBD
+ * specification cannot carry or a capacity above the template's range, and
+ * DataDiskError for a disk it could not create, grow or accept. */
 PreparedDataDisk prepareDataDisk(const Layout &layout,
 				 const std::filesystem::path &path,
 				 std::uint32_t gib);

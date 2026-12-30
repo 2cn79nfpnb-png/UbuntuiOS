@@ -127,9 +127,10 @@ void test_explicit_defaults_are_preserved()
 	require(options.engine == uml::runtime::ExecutionEngine::gadgets,
 		"separate engine argument was not parsed");
 	/* The seven explicit values, plus the management-console name and
-	 * directory the guest needs and the caller did not supply. */
-	require(options.arguments.size() == 9,
-		"explicit kernel policy values were duplicated");
+	 * directory and the two write-back sysctls the guest needs and the
+	 * caller did not supply. */
+	require(options.arguments.size() == 11,
+		"explicit kernel policy values were duplicated or a default was lost");
 	require(starts_with_any(options, "umid=") &&
 		starts_with_any(options, "uml_dir="),
 		"the guest was left without a management-console location");
@@ -167,6 +168,183 @@ void test_explicit_defaults_are_preserved()
 		!uml::emulator::prepare_emulator_options(
 			1, plain, "/tmp/a,b.erofs").valid,
 		"a rootfs path the UBD argument cannot carry was accepted");
+}
+
+void test_every_guest_writes_its_dirty_pages_back_soon()
+{
+	/* An abrupt end of the application takes the guest's page cache with
+	 * it, so every guest kind boots with the two-second write-back. */
+	constexpr std::string_view expire{
+		"sysctl.vm.dirty_expire_centisecs=200"};
+	constexpr std::string_view flusher{
+		"sysctl.vm.dirty_writeback_centisecs=200"};
+	const auto both = [&](const uml::emulator::EmulatorOptions &options) {
+		return options.valid && contains(options, expire) &&
+			contains(options, flusher) &&
+			count_prefixed(options, "sysctl.vm.dirty_expire_centisecs=") ==
+				1 &&
+			count_prefixed(options,
+				"sysctl.vm.dirty_writeback_centisecs=") == 1;
+	};
+
+	const char *linux_guest[]{"uml-test"};
+	require(both(uml::emulator::prepare_emulator_options(
+			1, linux_guest, "/tmp/rootfs.erofs")),
+		"a rootfs guest booted with the kernel's slow write-back");
+
+	/* The Android guest composes its own disks and has no rootfs. */
+	const char *android_guest[]{"ubd0=/tmp/system.img", "root=/dev/ubda",
+		"ubd1=/tmp/data.img", "ubd2=/tmp/cache.img", "androidboot.hardware=uml"};
+	require(both(uml::emulator::prepare_emulator_options(
+			5, android_guest, {})),
+		"a disk-composed guest booted with the kernel's slow write-back");
+
+	const char *explicit_values[]{"uml-test",
+		"sysctl.vm.dirty_expire_centisecs=3000",
+		"sysctl.vm.dirty_writeback_centisecs=500"};
+	const auto explicit_options = uml::emulator::prepare_emulator_options(
+		3, explicit_values, "/tmp/rootfs.erofs");
+	require(contains(explicit_options,
+			"sysctl.vm.dirty_expire_centisecs=3000") &&
+		contains(explicit_options,
+			"sysctl.vm.dirty_writeback_centisecs=500") &&
+		count_prefixed(explicit_options, "sysctl.vm.dirty_") == 2,
+		"a caller's own write-back value was replaced or duplicated");
+
+	const char *one_value[]{"uml-test",
+		"sysctl.vm.dirty_expire_centisecs=3000"};
+	const auto one = uml::emulator::prepare_emulator_options(
+		2, one_value, "/tmp/rootfs.erofs");
+	require(contains(one, "sysctl.vm.dirty_expire_centisecs=3000") &&
+		contains(one, flusher) &&
+		count_prefixed(one, "sysctl.vm.dirty_expire_centisecs=") == 1,
+		"naming one write-back value dropped the other's default");
+
+	const char *help[]{"--help"};
+	require(!starts_with_any(uml::emulator::prepare_emulator_options(
+			1, help, {}), "sysctl."),
+		"an informational invocation was given guest sysctls");
+}
+
+void test_the_callers_kernel_words_decide_the_write_back_defaults()
+{
+	/* The kernel reads the arguments as one line of words, so a caller names
+	 * a key in a word, wherever it is, and the defaults go among the
+	 * kernel's own words, ahead of a standalone `--`. */
+	constexpr std::string_view expire{"sysctl.vm.dirty_expire_centisecs"};
+	constexpr std::string_view flusher{"sysctl.vm.dirty_writeback_centisecs"};
+	const auto occurrences = [](const uml::emulator::EmulatorOptions &options,
+				     std::string_view text) {
+		std::size_t found = 0;
+		for (const auto &argument : options.arguments)
+			for (auto at = argument.find(text); at != std::string::npos;
+			     at = argument.find(text, at + 1U))
+				++found;
+		return found;
+	};
+	const auto index_of = [](const uml::emulator::EmulatorOptions &options,
+				  std::string_view value) {
+		const auto found = std::ranges::find(options.arguments, value);
+		return static_cast<std::size_t>(found - options.arguments.begin());
+	};
+	const auto prepare = [](std::initializer_list<const char *> words) {
+		std::vector<const char *> arguments{"uml-test"};
+		arguments.insert(arguments.end(), words.begin(), words.end());
+		return uml::emulator::prepare_emulator_options(
+			static_cast<int>(arguments.size()), arguments.data(),
+			"/tmp/rootfs.erofs");
+	};
+
+	/* One argument holding several words: its key is the caller's. */
+	const auto quoted = prepare({"quiet sysctl.vm.dirty_expire_centisecs=3000"});
+	require(quoted.valid && occurrences(quoted, expire) == 1 &&
+		contains(quoted, "quiet sysctl.vm.dirty_expire_centisecs=3000") &&
+		contains(quoted, "sysctl.vm.dirty_writeback_centisecs=200"),
+		"a key in a multi-word argument was set a second time, or its "
+		"neighbour's default was lost");
+
+	/* A caller's words, quoted whole, are still the caller's. */
+	const auto whole = prepare({"\"sysctl.vm.dirty_expire_centisecs=3000\""});
+	require(occurrences(whole, expire) == 1 &&
+		contains(whole, "sysctl.vm.dirty_writeback_centisecs=200"),
+		"a quoted key was set a second time");
+
+	/* The kernel sees a key inside another word's quotes as part of that
+	 * word, which is not the caller naming it. */
+	const auto inside = prepare({"foo=\"a sysctl.vm.dirty_expire_centisecs=5\""});
+	require(contains(inside, "sysctl.vm.dirty_expire_centisecs=200"),
+		"a key inside another word's quotes took the default away");
+
+	/* A sysctl is named with either separator. */
+	const auto slash = prepare({"sysctl.vm/dirty_expire_centisecs=3000"});
+	require(occurrences(slash, "dirty_expire_centisecs") == 1,
+		"a key written with a slash was set a second time");
+
+	/* Ahead of the separator, whatever follows it being init's. */
+	const auto separated = prepare({"quiet", "--", "/sbin/init", "single"});
+	const auto separator = index_of(separated, "--");
+	require(index_of(separated, "sysctl.vm.dirty_expire_centisecs=200") <
+			separator &&
+		index_of(separated, "sysctl.vm.dirty_writeback_centisecs=200") <
+			separator &&
+		index_of(separated, "/sbin/init") == separator + 1U &&
+		index_of(separated, "single") == separator + 2U,
+		"the write-back defaults were not put on the kernel's side of --");
+
+	/* A key after the separator is init's, not the caller naming it. */
+	const auto init_side = prepare(
+		{"quiet", "--", "sysctl.vm.dirty_expire_centisecs=9"});
+	const auto init_separator = index_of(init_side, "--");
+	require(index_of(init_side, "sysctl.vm.dirty_expire_centisecs=200") <
+			init_separator &&
+		index_of(init_side, "sysctl.vm.dirty_expire_centisecs=9") ==
+			init_separator + 1U,
+		"an init argument was taken for the caller's write-back value");
+
+	/* The separator inside a multi-word argument. */
+	const auto folded = prepare({"quiet -- /sbin/init"});
+	require(index_of(folded, "sysctl.vm.dirty_expire_centisecs=200") <
+			index_of(folded, "quiet -- /sbin/init") &&
+		index_of(folded, "sysctl.vm.dirty_writeback_centisecs=200") <
+			index_of(folded, "quiet -- /sbin/init"),
+		"the defaults followed a separator inside an argument");
+
+	/* Naming one key leaves the other's default, on the kernel's side. */
+	const auto one = prepare(
+		{"sysctl.vm.dirty_writeback_centisecs=9", "--", "single"});
+	require(occurrences(one, flusher) == 1 &&
+		contains(one, "sysctl.vm.dirty_writeback_centisecs=9") &&
+		index_of(one, "sysctl.vm.dirty_expire_centisecs=200") <
+			index_of(one, "--"),
+		"naming one write-back key lost the other's default");
+}
+
+void test_the_argument_count_guard_covers_every_appended_argument()
+{
+	/* The policy appends up to eleven arguments (ten with the write-back
+	 * pair on arm64, one more on the macOS x86-64 slice), so a caller's
+	 * count must leave room for eleven before the final count stops fitting
+	 * the kernel entry's int. */
+	constexpr int most = std::numeric_limits<int>::max();
+	require(uml::emulator::maximum_appended_arguments() == 11,
+		"the appended-argument allowance does not count the write-back pair");
+	require(uml::emulator::argument_count_fits(most - 11),
+		"the largest count that leaves room for every default was refused");
+	require(!uml::emulator::argument_count_fits(most - 10),
+		"a count that overflows once every default is appended was accepted");
+	require(!uml::emulator::argument_count_fits(-1),
+		"a negative argument count was accepted");
+
+	/* What a bare launch really appends stays inside the allowance. */
+	const char *bare[]{"uml-test"};
+	const auto options = uml::emulator::prepare_emulator_options(
+		1, bare, "/tmp/rootfs.erofs");
+	require(options.valid &&
+		static_cast<int>(options.arguments.size()) - 1 <=
+			uml::emulator::maximum_appended_arguments(),
+		"a bare launch appended more arguments than the guard allows for");
+	require(static_cast<int>(options.arguments.size()) - 1 >= 9,
+		"a bare launch appended fewer arguments than the guard assumes");
 }
 
 void test_x86_64_kernel_memory_accounting_policy()
@@ -626,6 +804,36 @@ void test_session_record_option()
 	const char *empty[]{"uml-test", "--session-record="};
 	require(!uml::emulator::prepare_emulator_options(2, empty,
 		"/tmp/rootfs.erofs").valid, "an empty session record was accepted");
+}
+
+void test_x86_code_cache_options()
+{
+	const char *absent[]{"uml-test"};
+	auto options = uml::emulator::prepare_emulator_options(1, absent,
+		"/tmp/rootfs.erofs");
+	require(options.x86_code_cache_path.empty() && options.x86_code_cache_key_fd == -1,
+		"a launch that names no code cache got one");
+	const char *named[]{"uml-test", "--x86-code-cache=/tmp/code cache",
+		"--x86-code-cache-key-fd=7", "ip=dhcp"};
+	options = uml::emulator::prepare_emulator_options(4, named,
+		"/tmp/rootfs.erofs");
+	require(options.valid && options.x86_code_cache_path == "/tmp/code cache" &&
+		options.x86_code_cache_key_fd == 7 && !contains(options, named[1]) &&
+		!contains(options, named[2]) && contains(options, "ip=dhcp"),
+		"the code cache was not consumed by the host");
+	for (const char *bad : {"--x86-code-cache=relative", "--x86-code-cache=",
+		"--x86-code-cache-key-fd=2", "--x86-code-cache-key-fd=3x"}) {
+		const char *arguments[]{"uml-test", "--x86-code-cache=/tmp/code",
+			"--x86-code-cache-key-fd=3", bad};
+		require(!uml::emulator::prepare_emulator_options(4, arguments,
+			"/tmp/rootfs.erofs").valid, "a bad code cache option was accepted");
+	}
+	for (const char *alone : {"--x86-code-cache=/tmp/code", "--x86-code-cache-key-fd=3"}) {
+		const char *arguments[]{"uml-test", alone};
+		require(!uml::emulator::prepare_emulator_options(2, arguments,
+			"/tmp/rootfs.erofs").valid,
+			"a folder without a key, or a key without a folder, was accepted");
+	}
 }
 
 void test_jit_tier_option()
@@ -1141,6 +1349,105 @@ void test_invalid_and_informational_inputs()
 
 } // namespace
 
+/* A macOS run of the x86-64 JIT takes a device's cache budget by the rule the
+ * application on that device follows: the named device's, else the stated
+ * process limit's, else the default device's. */
+void test_an_x86_64_jit_run_takes_a_devices_budget()
+{
+	namespace budget = uml::runtime::guest_memory;
+	namespace x86_device = uml::runtime::x86_jit_device;
+	constexpr std::size_t mib = 1024U * 1024U;
+	const auto prepare = [](std::vector<std::string> arguments,
+				 bool reproduces) {
+		std::vector<const char *> pointers;
+		for (const auto &argument : arguments)
+			pointers.push_back(argument.c_str());
+		return uml::emulator::prepare_emulator_options(
+			static_cast<int>(pointers.size()), pointers.data(),
+			"/tmp/rootfs.erofs", reproduces);
+	};
+	/* The device classes the memory table ships to, told as a limit. */
+	struct Class {
+		std::uint32_t limit_mib;
+		unsigned vcpus;
+		std::uint32_t guest_mib;
+	};
+	constexpr Class classes[] = {
+		{2867, 6, 1536}, {4096, 6, 2560}, {4608, 6, 3072},
+		{5632, 6, 3584}, {6144, 6, 4096}, {6144, 8, 4096},
+		{8192, 6, 4096}, {8192, 8, 4096}, {12288, 8, 4096},
+	};
+	for (const auto &device : classes) {
+		const auto limit = std::to_string(device.limit_mib);
+		const auto options = prepare({"uml-test", "--execution-engine=jit",
+			"--memory-limit=" + limit + "M",
+			"ncpus=" + std::to_string(device.vcpus),
+			"mem=" + std::to_string(device.guest_mib) + "M"}, true);
+		require(options.valid && options.guest_cpus == device.vcpus &&
+				options.jit_cache_budget ==
+					budget::jit_cache_budget(device.guest_mib * mib,
+						device.limit_mib * mib, device.vcpus, true),
+			"a macOS run did not take the budget of the class of limit " +
+				limit + " MiB");
+	}
+	/* Each named device and the default one, without a stated limit. */
+	for (const auto &device : x86_device::devices) {
+		const auto options = prepare({"uml-test", "--execution-engine=jit",
+			"--jit-device=" + std::string{device.name},
+			"ncpus=" + std::to_string(device.vcpus), "mem=4096M"}, true);
+		require(options.valid && options.jit_device == &device &&
+				options.jit_cache_budget ==
+					budget::jit_cache_budget(4096 * mib,
+						device.limit_mib * mib, device.vcpus, true),
+			"a macOS run did not take the named device's budget");
+		require(!starts_with_any(options, "--jit-device"),
+			"the device option reached the kernel command line");
+	}
+	const auto unnamed = prepare({"uml-test", "--execution-engine=jit",
+		"ncpus=6", "mem=4096M"}, true);
+	require(unnamed.jit_device == nullptr &&
+			unnamed.jit_cache_budget ==
+				budget::jit_cache_budget(4096 * mib,
+					x86_device::default_device.limit_mib * mib, 6, true),
+		"a macOS run without a device did not take the default device's "
+		"budget");
+	/* A named device wins over a stated limit; a stated budget over both. */
+	const auto named = prepare({"uml-test", "--execution-engine=jit",
+		"--jit-device=ipad-mini-6", "--memory-limit=8192M", "ncpus=6",
+		"mem=4096M"}, true);
+	require(named.jit_cache_budget ==
+			budget::jit_cache_budget(4096 * mib, 2867 * mib, 6, true),
+		"a stated limit replaced the named device's");
+	const auto stated = prepare({"uml-test", "--execution-engine=jit",
+		"--jit-cache-budget=256M", "ncpus=6", "mem=4096M"}, true);
+	require(stated.jit_cache_budget == 256 * mib,
+		"the device replaced a stated budget");
+	/* The gadget engine takes no device's JIT budget. */
+	const auto gadgets = prepare({"uml-test", "--execution-engine=gadgets",
+		"ncpus=6", "mem=4096M"}, true);
+	require(gadgets.jit_cache_budget == 2048 * mib,
+		"a gadget run took a device's JIT budget");
+	require(!prepare({"uml-test", "--jit-device=ipad-mini-9"}, true).valid,
+		"an unknown device was accepted");
+	/* A launch without ncpus= takes the device's count, at most the
+	 * host's. */
+	const auto host = uml::emulator::default_application_guest_cpu_count();
+	require(uml::emulator::launch_guest_cpu_count(
+			{"--execution-engine=jit"}, true) ==
+				std::min(x86_device::default_device.vcpus, host) &&
+			uml::emulator::launch_guest_cpu_count(
+				{"--execution-engine", "jit",
+					"--jit-device=ipad-mini-6"},
+				true) == std::min(6U, host) &&
+			uml::emulator::launch_guest_cpu_count({"ncpus=2",
+				"--execution-engine=jit"}, true) == 2 &&
+			uml::emulator::launch_guest_cpu_count(
+				{"--execution-engine=gadgets"}, true) == host &&
+			uml::emulator::launch_guest_cpu_count(
+				{"--execution-engine=jit"}, false) == host,
+		"the launch vCPU count did not follow the device");
+}
+
 int main()
 {
 	try {
@@ -1149,6 +1456,9 @@ int main()
 		::unsetenv(uml::platform::memory_limit_variable);
 		test_defaults_and_engine_selection();
 		test_explicit_defaults_are_preserved();
+		test_every_guest_writes_its_dirty_pages_back_soon();
+		test_the_callers_kernel_words_decide_the_write_back_defaults();
+		test_the_argument_count_guard_covers_every_appended_argument();
 		test_x86_64_kernel_memory_accounting_policy();
 		test_guest_memory_budget_matches_kernel_memparse();
 		test_gadget_cache_budget_option();
@@ -1156,9 +1466,11 @@ int main()
 		test_aot_release_option();
 		test_memory_limit_option();
 		test_default_jit_cache_budget_follows_the_memory_limit();
+		test_an_x86_64_jit_run_takes_a_devices_budget();
 		test_jit_tier_option();
 		test_guest_hibernation_option();
 		test_session_record_option();
+		test_x86_code_cache_options();
 		test_scalable_native_kernel_layout_geometry();
 		test_process_native_window_is_one_reservation();
 		test_native_guest_memory_trial_leaves_the_window_whole();

@@ -14,18 +14,37 @@ The runner imports this module and is GPL-2.0-or-later. `gamepad_wire.py` is the
 """
 
 from __future__ import annotations
+
 # Standalone runners must not leave source-adjacent bytecode caches.
 __import__("sys").dont_write_bytecode = True
 
+import pathlib  # noqa: E402
 import struct
 from dataclasses import dataclass
 
 import gamepad_wire as wire
 
+REPOSITORY = pathlib.Path(__file__).resolve().parents[3]
+XBOX_BLUETOOTH_FIXTURE_PATH = (
+    REPOSITORY / "tests" / "unit" / "andarium" / "fixtures" / "gamepad-xbox-bluetooth.txt"
+)
+
 # Android's key codes (android.view.KeyEvent) and axes (android.view.MotionEvent), by the names the probe reports.
 KEYCODES = {
-    "a": 96, "b": 97, "x": 99, "y": 100, "l1": 102, "r1": 103, "l2": 104, "r2": 105,
-    "thumbl": 106, "thumbr": 107, "start": 108, "select": 109, "mode": 110,
+    "a": 96,
+    "b": 97,
+    "x": 99,
+    "y": 100,
+    "l1": 102,
+    "r1": 103,
+    "l2": 104,
+    "r2": 105,
+    "thumbl": 106,
+    "thumbr": 107,
+    "start": 108,
+    "select": 109,
+    "mode": 110,
+    "record": 130,
 }
 # A button the system itself may consume (the gamepad Home), so a runner treats its delivery as advisory.
 ADVISORY_BUTTONS = frozenset({"mode"})
@@ -47,6 +66,7 @@ class Identity:
 @dataclass(frozen=True)
 class State:
     """What a controller's elements read. Sticks and triggers are 8-bit, with 128 the stick's centre."""
+
     buttons: frozenset[str] = frozenset()
     left: tuple[int, int] = (128, 128)
     right: tuple[int, int] = (128, 128)
@@ -59,6 +79,7 @@ NEUTRAL = State()
 
 
 # ---- HID report descriptors, assembled from items.
+
 
 def _unsigned_size(value: int) -> tuple[int, int]:
     return (1, 1) if value < 1 << 8 else (2, 2) if value < 1 << 16 else (4, 3)
@@ -75,20 +96,60 @@ def _item(kind: int, tag: int, value: int | None = None, signed: bool = False) -
     return bytes([tag << 4 | kind << 2 | code]) + value.to_bytes(size, "little", signed=signed)
 
 
-def usage_page(page: int) -> bytes: return _item(1, 0x0, page)
-def logical_minimum(value: int) -> bytes: return _item(1, 0x1, value, signed=True)
-def logical_maximum(value: int) -> bytes: return _item(1, 0x2, value, signed=True)
-def physical_minimum(value: int) -> bytes: return _item(1, 0x3, value, signed=True)
-def physical_maximum(value: int) -> bytes: return _item(1, 0x4, value, signed=True)
-def unit(value: int) -> bytes: return _item(1, 0x6, value)
-def report_size(bits: int) -> bytes: return _item(1, 0x7, bits)
-def report_id(number: int) -> bytes: return _item(1, 0x8, number)
-def report_count(count: int) -> bytes: return _item(1, 0x9, count)
-def usage(code: int) -> bytes: return _item(2, 0x0, code)
-def usage_minimum(code: int) -> bytes: return _item(2, 0x1, code)
-def usage_maximum(code: int) -> bytes: return _item(2, 0x2, code)
-def collection(kind: int) -> bytes: return _item(0, 0xA, kind)
-def end_collection() -> bytes: return _item(0, 0xC)
+def usage_page(page: int) -> bytes:
+    return _item(1, 0x0, page)
+
+
+def logical_minimum(value: int) -> bytes:
+    return _item(1, 0x1, value, signed=True)
+
+
+def logical_maximum(value: int) -> bytes:
+    return _item(1, 0x2, value, signed=True)
+
+
+def physical_minimum(value: int) -> bytes:
+    return _item(1, 0x3, value, signed=True)
+
+
+def physical_maximum(value: int) -> bytes:
+    return _item(1, 0x4, value, signed=True)
+
+
+def unit(value: int) -> bytes:
+    return _item(1, 0x6, value)
+
+
+def report_size(bits: int) -> bytes:
+    return _item(1, 0x7, bits)
+
+
+def report_id(number: int) -> bytes:
+    return _item(1, 0x8, number)
+
+
+def report_count(count: int) -> bytes:
+    return _item(1, 0x9, count)
+
+
+def usage(code: int) -> bytes:
+    return _item(2, 0x0, code)
+
+
+def usage_minimum(code: int) -> bytes:
+    return _item(2, 0x1, code)
+
+
+def usage_maximum(code: int) -> bytes:
+    return _item(2, 0x2, code)
+
+
+def collection(kind: int) -> bytes:
+    return _item(0, 0xA, kind)
+
+
+def end_collection() -> bytes:
+    return _item(0, 0xC)
 
 
 DATA_VARIABLE = 0x02
@@ -96,13 +157,28 @@ CONSTANT = 0x03
 DATA_VARIABLE_NULL_STATE = 0x42
 
 
-def input_item(flags: int) -> bytes: return _item(0, 0x8, flags)
-def output_item(flags: int) -> bytes: return _item(0, 0x9, flags)
-def feature_item(flags: int) -> bytes: return _item(0, 0xB, flags)
+def input_item(flags: int) -> bytes:
+    return _item(0, 0x8, flags)
 
 
-def _field(size: int, count: int, low: int, high: int, kind=input_item, flags: int = DATA_VARIABLE) -> bytes:
-    return logical_minimum(low) + logical_maximum(high) + report_size(size) + report_count(count) + kind(flags)
+def output_item(flags: int) -> bytes:
+    return _item(0, 0x9, flags)
+
+
+def feature_item(flags: int) -> bytes:
+    return _item(0, 0xB, flags)
+
+
+def _field(
+    size: int, count: int, low: int, high: int, kind=input_item, flags: int = DATA_VARIABLE
+) -> bytes:
+    return (
+        logical_minimum(low)
+        + logical_maximum(high)
+        + report_size(size)
+        + report_count(count)
+        + kind(flags)
+    )
 
 
 def _padding(bits: int, kind=input_item) -> bytes:
@@ -110,13 +186,25 @@ def _padding(bits: int, kind=input_item) -> bytes:
 
 
 def _hat(low: int, high: int) -> bytes:
-    return (usage_page(0x01) + usage(0x39) + physical_minimum(0) + physical_maximum(315) + unit(0x14)
-            + _field(4, 1, low, high, flags=DATA_VARIABLE_NULL_STATE) + _padding(4))
+    return (
+        usage_page(0x01)
+        + usage(0x39)
+        + physical_minimum(0)
+        + physical_maximum(315)
+        + unit(0x14)
+        + _field(4, 1, low, high, flags=DATA_VARIABLE_NULL_STATE)
+        + _padding(4)
+    )
 
 
 def _buttons(count: int) -> bytes:
-    return (usage_page(0x09) + usage_minimum(1) + usage_maximum(count) + _field(1, count, 0, 1)
-            + _padding(16 - count))
+    return (
+        usage_page(0x09)
+        + usage_minimum(1)
+        + usage_maximum(count)
+        + _field(1, count, 0, 1)
+        + _padding(16 - count)
+    )
 
 
 def _gamepad(*body: bytes) -> bytes:
@@ -127,31 +215,61 @@ def generic_descriptor() -> bytes:
     """Report 1 of 9 bytes: X, Y, Z, Rz, Brake, Accelerator (8 bits each), the hat, fifteen buttons."""
     return _gamepad(
         report_id(1),
-        usage_page(0x01), usage(0x30), usage(0x31), usage(0x32), usage(0x35), _field(8, 4, 0, 255),
-        usage_page(0x02), usage(0xC5), usage(0xC4), _field(8, 2, 0, 255),
+        usage_page(0x01),
+        usage(0x30),
+        usage(0x31),
+        usage(0x32),
+        usage(0x35),
+        _field(8, 4, 0, 255),
+        usage_page(0x02),
+        usage(0xC5),
+        usage(0xC4),
+        _field(8, 2, 0, 255),
         _hat(0, 7),
-        _buttons(15))
+        _buttons(15),
+    )
 
 
 def xbox_descriptor() -> bytes:
     """Report 1 of 15 bytes (sticks of 16 bits, triggers of 10 bits, the hat from 1, fifteen buttons) and the
     force feedback output report 3 of 8 bytes that hid-microsoft's xb1s_ff_report fills."""
     force_feedback = (
-        usage_page(0x0F) + usage(0x21) + collection(0x02) + report_id(3)
-        + usage(0x97) + _field(4, 1, 0, 1, output_item) + _padding(4, output_item)
-        + usage(0x70) + _field(8, 4, 0, 100, output_item)
-        + usage(0x50) + _field(8, 1, 0, 255, output_item)
-        + usage(0xA7) + _field(8, 1, 0, 255, output_item)
-        + usage(0x7C) + _field(8, 1, 0, 255, output_item)
-        + end_collection())
+        usage_page(0x0F)
+        + usage(0x21)
+        + collection(0x02)
+        + report_id(3)
+        + usage(0x97)
+        + _field(4, 1, 0, 1, output_item)
+        + _padding(4, output_item)
+        + usage(0x70)
+        + _field(8, 4, 0, 100, output_item)
+        + usage(0x50)
+        + _field(8, 1, 0, 255, output_item)
+        + usage(0xA7)
+        + _field(8, 1, 0, 255, output_item)
+        + usage(0x7C)
+        + _field(8, 1, 0, 255, output_item)
+        + end_collection()
+    )
     return _gamepad(
         report_id(1),
-        usage_page(0x01), usage(0x30), usage(0x31), usage(0x32), usage(0x35), _field(16, 4, 0, 65535),
-        usage_page(0x02), usage(0xC5), _field(10, 1, 0, 1023), _padding(6),
-        usage(0xC4), _field(10, 1, 0, 1023), _padding(6),
+        usage_page(0x01),
+        usage(0x30),
+        usage(0x31),
+        usage(0x32),
+        usage(0x35),
+        _field(16, 4, 0, 65535),
+        usage_page(0x02),
+        usage(0xC5),
+        _field(10, 1, 0, 1023),
+        _padding(6),
+        usage(0xC4),
+        _field(10, 1, 0, 1023),
+        _padding(6),
         _hat(1, 8),
         _buttons(15),
-        force_feedback)
+        force_feedback,
+    )
 
 
 def dualsense_descriptor() -> bytes:
@@ -161,16 +279,36 @@ def dualsense_descriptor() -> bytes:
     vendor = usage_page(0xFF00)
     return _gamepad(
         report_id(1),
-        usage_page(0x01), usage(0x30), usage(0x31), usage(0x32), usage(0x35), usage(0x33), usage(0x34),
+        usage_page(0x01),
+        usage(0x30),
+        usage(0x31),
+        usage(0x32),
+        usage(0x35),
+        usage(0x33),
+        usage(0x34),
         _field(8, 6, 0, 255),
-        vendor, usage(0x20), _field(8, 1, 0, 255),
+        vendor,
+        usage(0x20),
+        _field(8, 1, 0, 255),
         _hat(0, 7),
-        vendor, usage(0x21), _field(1, 24, 0, 1),
-        usage(0x22), _field(8, 52, 0, 255),
-        report_id(2), usage(0x23), _field(8, 62, 0, 255, output_item),
-        report_id(5), usage(0x24), _field(8, 40, 0, 255, feature_item),
-        report_id(9), usage(0x25), _field(8, 19, 0, 255, feature_item),
-        report_id(0x20), usage(0x26), _field(8, 63, 0, 255, feature_item))
+        vendor,
+        usage(0x21),
+        _field(1, 24, 0, 1),
+        usage(0x22),
+        _field(8, 52, 0, 255),
+        report_id(2),
+        usage(0x23),
+        _field(8, 62, 0, 255, output_item),
+        report_id(5),
+        usage(0x24),
+        _field(8, 40, 0, 255, feature_item),
+        report_id(9),
+        usage(0x25),
+        _field(8, 19, 0, 255, feature_item),
+        report_id(0x20),
+        usage(0x26),
+        _field(8, 63, 0, 255, feature_item),
+    )
 
 
 def report_sizes(descriptor: bytes) -> dict[tuple[str, int], int]:
@@ -186,7 +324,7 @@ def report_sizes(descriptor: bytes) -> dict[tuple[str, int], int]:
         length = (0, 1, 2, 4)[prefix & 3]
         if prefix == 0xFE or position + 1 + length > len(descriptor):
             raise ValueError("a descriptor item runs past the end")
-        value = int.from_bytes(descriptor[position + 1:position + 1 + length], "little")
+        value = int.from_bytes(descriptor[position + 1 : position + 1 + length], "little")
         kind, tag = (prefix >> 2) & 3, prefix >> 4
         position += 1 + length
         if kind == 1 and tag == 0x7:
@@ -214,6 +352,7 @@ def report_sizes(descriptor: bytes) -> dict[tuple[str, int], int]:
 
 # ---- The families.
 
+
 @dataclass
 class Family:
     key: str
@@ -239,8 +378,17 @@ class Family:
 
     def create_frame(self, slot: int) -> bytes:
         identity = self.identity
-        return wire.create(slot, identity.bus, identity.vendor, identity.product, identity.version, 0,
-                           identity.name, self.uniq(slot), self.descriptor)
+        return wire.create(
+            slot,
+            identity.bus,
+            identity.vendor,
+            identity.product,
+            identity.version,
+            0,
+            identity.name,
+            self.uniq(slot),
+            self.descriptor,
+        )
 
     def input_frame(self, slot: int, state: State, sequence: int = 0) -> bytes:
         return wire.input_report(slot, self.report(state, sequence))
@@ -252,41 +400,97 @@ class Family:
 class GenericFamily(Family):
     # Button numbers of the descriptor's fifteen (1 based): their evdev codes run from BTN_SOUTH, and Generic.kl
     # reads 0x133 and 0x134 as X and Y.
-    BUTTON_NUMBERS = {"a": 1, "b": 2, "x": 4, "y": 5, "l1": 7, "r1": 8, "l2": 9, "r2": 10, "select": 11,
-                      "start": 12, "mode": 13, "thumbl": 14, "thumbr": 15}
+    BUTTON_NUMBERS = {
+        "a": 1,
+        "b": 2,
+        "x": 4,
+        "y": 5,
+        "l1": 7,
+        "r1": 8,
+        "l2": 9,
+        "r2": 10,
+        "select": 11,
+        "start": 12,
+        "mode": 13,
+        "thumbl": 14,
+        "thumbr": 15,
+    }
 
     def __init__(self) -> None:
-        super().__init__("generic", Identity(wire.BUS_USB, 0, 0, 0x0100, "Game Controller"), generic_descriptor(),
-                         "Generic.kl", tuple(self.BUTTON_NUMBERS), vibrators=0)
+        super().__init__(
+            "generic",
+            Identity(wire.BUS_USB, 0, 0, 0x0100, "Game Controller"),
+            generic_descriptor(),
+            "Generic.kl",
+            tuple(self.BUTTON_NUMBERS),
+            vibrators=0,
+        )
 
     def report(self, state: State, sequence: int = 0) -> bytes:
         mask = sum(1 << (self.BUTTON_NUMBERS[name] - 1) for name in state.buttons)
         hat = 8 if state.hat is None else state.hat
-        return struct.pack("<B4BBBBH", 1, *state.left, *state.right, state.left_trigger, state.right_trigger,
-                           hat, mask)
+        return struct.pack(
+            "<B4BBBBH",
+            1,
+            *state.left,
+            *state.right,
+            state.left_trigger,
+            state.right_trigger,
+            hat,
+            mask,
+        )
 
 
 class XboxFamily(Family):
-    BUTTON_NUMBERS = {"a": 1, "b": 2, "x": 4, "y": 5, "l1": 7, "r1": 8, "select": 11, "start": 12, "mode": 13,
-                      "thumbl": 14, "thumbr": 15}
+    BUTTON_NUMBERS = {
+        "a": 1,
+        "b": 2,
+        "x": 4,
+        "y": 5,
+        "l1": 7,
+        "r1": 8,
+        "select": 11,
+        "start": 12,
+        "mode": 13,
+        "thumbl": 14,
+        "thumbr": 15,
+    }
 
     def __init__(self) -> None:
-        super().__init__("xbox", Identity(wire.BUS_BLUETOOTH, 0x045E, 0x0B13, 0x0100, "Xbox Wireless Controller"),
-                         xbox_descriptor(), "Generic.kl", tuple(self.BUTTON_NUMBERS), vibrators=2)
+        super().__init__(
+            "xbox",
+            Identity(wire.BUS_BLUETOOTH, 0x045E, 0x0B13, 0x0100, "Xbox Wireless Controller"),
+            xbox_descriptor(),
+            "Generic.kl",
+            tuple(self.BUTTON_NUMBERS),
+            vibrators=2,
+        )
 
     def report(self, state: State, sequence: int = 0) -> bytes:
         mask = sum(1 << (self.BUTTON_NUMBERS[name] - 1) for name in state.buttons)
         hat = 0 if state.hat is None else state.hat + 1
         trigger = lambda value: (value * 1023 + 127) // 255  # noqa: E731
-        return struct.pack("<BHHHHHHBH", 1, state.left[0] * 257, state.left[1] * 257, state.right[0] * 257,
-                           state.right[1] * 257, trigger(state.left_trigger), trigger(state.right_trigger), hat, mask)
+        return struct.pack(
+            "<BHHHHHHBH",
+            1,
+            state.left[0] * 257,
+            state.left[1] * 257,
+            state.right[0] * 257,
+            state.right[1] * 257,
+            trigger(state.left_trigger),
+            trigger(state.right_trigger),
+            hat,
+            mask,
+        )
 
     def decode_output(self, data: bytes) -> XboxOutput | None:
         """The force feedback report: id 3, the enable bits, four magnitudes of which the third is the strong
         (left) motor and the fourth the weak (right), the duration, the delay and the loop count."""
         if len(data) != 9 or data[0] != 3:
             return None
-        return XboxOutput(enable=data[1], strong=data[4], weak=data[5], duration=data[6], loops=data[8])
+        return XboxOutput(
+            enable=data[1], strong=data[4], weak=data[5], duration=data[6], loops=data[8]
+        )
 
 
 @dataclass(frozen=True)
@@ -328,7 +532,8 @@ class DualSenseOutput:
     def rumble_valid(self) -> bool:
         """Whether the report carries rumble: the new firmware's flag in flag 2 with the haptics select."""
         return bool(self.valid_flag2 & DS_VALID_FLAG2_COMPATIBLE_VIBRATION2) and bool(
-            self.valid_flag0 & DS_VALID_FLAG0_HAPTICS_SELECT)
+            self.valid_flag0 & DS_VALID_FLAG0_HAPTICS_SELECT
+        )
 
     @property
     def rumble(self) -> tuple[int, int]:
@@ -344,30 +549,59 @@ class DualSenseOutput:
 
 
 class DualSenseFamily(Family):
-    BUTTON_BITS = {"x": (0, 4), "a": (0, 5), "b": (0, 6), "y": (0, 7), "l1": (1, 0), "r1": (1, 1), "l2": (1, 2),
-                   "r2": (1, 3), "select": (1, 4), "start": (1, 5), "thumbl": (1, 6), "thumbr": (1, 7),
-                   "mode": (2, 0)}
+    BUTTON_BITS = {
+        "x": (0, 4),
+        "a": (0, 5),
+        "b": (0, 6),
+        "y": (0, 7),
+        "l1": (1, 0),
+        "r1": (1, 1),
+        "l2": (1, 2),
+        "r2": (1, 3),
+        "select": (1, 4),
+        "start": (1, 5),
+        "thumbl": (1, 6),
+        "thumbr": (1, 7),
+        "mode": (2, 0),
+    }
 
     def __init__(self) -> None:
-        super().__init__("dualsense", Identity(wire.BUS_USB, 0x054C, 0x0CE6, 0x0100, "DualSense Wireless Controller"),
-                         dualsense_descriptor(), "Vendor_054c_Product_0ce6.kl", tuple(self.BUTTON_BITS),
-                         vibrators=2, lights=True, battery=True,
-                         notes="the driver raises the version to 0x8100 and sets uniq to the pairing address")
+        super().__init__(
+            "dualsense",
+            Identity(wire.BUS_USB, 0x054C, 0x0CE6, 0x0100, "DualSense Wireless Controller"),
+            dualsense_descriptor(),
+            "Vendor_054c_Product_0ce6.kl",
+            tuple(self.BUTTON_BITS),
+            vibrators=2,
+            lights=True,
+            battery=True,
+            notes="the driver raises the version to 0x8100 and sets uniq to the pairing address",
+        )
 
     @staticmethod
     def mac(slot: int) -> bytes:
         """A locally administered address that depends only on the slot (the driver prints it reversed)."""
         return bytes([slot, 0x4E, 0x52, 0x41, 0x4B, 0x02])
 
-    def report(self, state: State, sequence: int = 0, battery_units: int = DS_BATTERY_UNITS) -> bytes:
+    def report(
+        self, state: State, sequence: int = 0, battery_units: int = DS_BATTERY_UNITS
+    ) -> bytes:
         buttons = [0, 0, 0, 0]
         for name in state.buttons:
             byte, bit = self.BUTTON_BITS[name]
             buttons[byte] |= 1 << bit
         buttons[0] |= 8 if state.hat is None else state.hat
         payload = bytearray(63)
-        payload[0:6] = bytes([state.left[0], state.left[1], state.right[0], state.right[1], state.left_trigger,
-                              state.right_trigger])
+        payload[0:6] = bytes(
+            [
+                state.left[0],
+                state.left[1],
+                state.right[0],
+                state.right[1],
+                state.left_trigger,
+                state.right_trigger,
+            ]
+        )
         payload[6] = sequence & 0xFF
         payload[7:11] = bytes(buttons)
         # Both touch points inactive (contact bit 7), the sensors at rest, the status block after them.
@@ -387,7 +621,9 @@ class DualSenseFamily(Family):
             return bytes(data)
         if number == 0x09:  # pairing: the address the driver puts in uniq
             return bytes([0x09]) + self.mac(slot) + bytes(13)
-        if number == 0x20:  # firmware: hardware and firmware versions, the feature version at byte 44
+        if (
+            number == 0x20
+        ):  # firmware: hardware and firmware versions, the feature version at byte 44
             data = bytearray(64)
             data[0] = 0x20
             struct.pack_into("<II", data, 24, 0x00000100, 0x01000200)
@@ -401,9 +637,16 @@ class DualSenseFamily(Family):
         brightness, the player LEDs and the lightbar's red, green and blue."""
         if len(data) != 63 or data[0] != 2:
             return None
-        return DualSenseOutput(valid_flag0=data[1], valid_flag1=data[2], valid_flag2=data[39],
-                               motor_right=data[3], motor_left=data[4], lightbar_setup=data[42],
-                               player_leds=data[44], lightbar=(data[45], data[46], data[47]))
+        return DualSenseOutput(
+            valid_flag0=data[1],
+            valid_flag1=data[2],
+            valid_flag2=data[39],
+            motor_right=data[3],
+            motor_left=data[4],
+            lightbar_setup=data[42],
+            player_leds=data[44],
+            lightbar=(data[45], data[46], data[47]),
+        )
 
 
 def families() -> dict[str, Family]:
@@ -411,6 +654,7 @@ def families() -> dict[str, Family]:
 
 
 # ---- What Android must report for a family, from its key layout and the driver's axes.
+
 
 def expected_stick(raw: int) -> float:
     """The normalised value Android reports for an 8-bit stick reading (the range maps to -1 to 1)."""
@@ -424,8 +668,128 @@ def expected_trigger(raw: int) -> float:
 def expected_state_axes(state: State) -> dict[str, float]:
     hat_x, hat_y = (0, 0) if state.hat is None else HAT_AXES[state.hat]
     return {
-        "x": expected_stick(state.left[0]), "y": expected_stick(state.left[1]),
-        "z": expected_stick(state.right[0]), "rz": expected_stick(state.right[1]),
-        "ltrigger": expected_trigger(state.left_trigger), "rtrigger": expected_trigger(state.right_trigger),
-        "hat_x": float(hat_x), "hat_y": float(hat_y),
+        "x": expected_stick(state.left[0]),
+        "y": expected_stick(state.left[1]),
+        "z": expected_stick(state.right[0]),
+        "rz": expected_stick(state.right[1]),
+        "ltrigger": expected_trigger(state.left_trigger),
+        "rtrigger": expected_trigger(state.right_trigger),
+        "hat_x": float(hat_x),
+        "hat_y": float(hat_y),
     }
+
+
+# ---- Swift-generated XboxProfile (045e:0b13 Bluetooth 17-byte) fixture contract.
+
+XBOX_BLUETOOTH_BUTTONS = (
+    "a",
+    "b",
+    "x",
+    "y",
+    "l1",
+    "r1",
+    "l2",
+    "r2",
+    "select",
+    "start",
+    "mode",
+    "thumbl",
+    "thumbr",
+    "record",
+)
+# Linux evdev keys reported by `getevent -lp` for the 15 contiguous Button Page slots (3=BTN_C, 6=BTN_Z are unused
+# zero bits) plus Consumer Record (0x0c:0x00b2).
+XBOX_BLUETOOTH_EVDEV_KEYS = frozenset(
+    {
+        "KEY_RECORD",
+        "BTN_GAMEPAD",
+        "BTN_EAST",
+        "BTN_C",
+        "BTN_NORTH",
+        "BTN_WEST",
+        "BTN_Z",
+        "BTN_TL",
+        "BTN_TR",
+        "BTN_TL2",
+        "BTN_TR2",
+        "BTN_SELECT",
+        "BTN_START",
+        "BTN_MODE",
+        "BTN_THUMBL",
+        "BTN_THUMBR",
+    }
+)
+# Expected Android InputDevice motion ranges for the 16-bit stick (flat=4095/32767.5), 10-bit trigger (flat=63/1023)
+# and hat (-1..1, flat=0) axes.
+_STICK_RANGE = (-1.0, 1.0, 4095.0 / 32767.5, 255.0 / 32767.5)
+_TRIGGER_RANGE = (0.0, 1.0, 63.0 / 1023.0, 3.0 / 1023.0)
+_HAT_RANGE = (-1.0, 1.0, 0.0, 0.0)
+XBOX_BLUETOOTH_MOTION_RANGES: dict[str, tuple[float, float, float, float]] = {
+    "AXIS_X": _STICK_RANGE,
+    "AXIS_Y": _STICK_RANGE,
+    "AXIS_Z": _STICK_RANGE,
+    "AXIS_RZ": _STICK_RANGE,
+    "AXIS_LTRIGGER": _TRIGGER_RANGE,
+    "AXIS_RTRIGGER": _TRIGGER_RANGE,
+    "AXIS_BRAKE": _TRIGGER_RANGE,
+    "AXIS_GAS": _TRIGGER_RANGE,
+    "AXIS_HAT_X": _HAT_RANGE,
+    "AXIS_HAT_Y": _HAT_RANGE,
+}
+XBOX_BLUETOOTH_AXIS_CASES: tuple[tuple[str, dict[str, float]], ...] = (
+    ("left-x-low", {"x": -1.0, "y": 0.0}),
+    ("left-x-high", {"x": 1.0, "y": 0.0}),
+    ("left-y-low", {"x": 0.0, "y": -1.0}),
+    ("left-y-high", {"x": 0.0, "y": 1.0}),
+    ("left-diagonal", {"x": 0.5, "y": -0.5}),
+    ("right-x-low", {"z": -1.0, "rz": 0.0}),
+    ("right-x-high", {"z": 1.0, "rz": 0.0}),
+    ("right-y-low", {"z": 0.0, "rz": -1.0}),
+    ("right-y-high", {"z": 0.0, "rz": 1.0}),
+    ("ltrigger-half", {"ltrigger": 0.5005}),
+    ("ltrigger-full", {"ltrigger": 1.0}),
+    ("ltrigger-full-digital", {"ltrigger": 1.0}),
+    ("rtrigger-half", {"rtrigger": 0.5005}),
+    ("rtrigger-full", {"rtrigger": 1.0}),
+    ("rtrigger-full-digital", {"rtrigger": 1.0}),
+    ("hat-0", {"hat_x": 0.0, "hat_y": -1.0}),
+    ("hat-1", {"hat_x": 1.0, "hat_y": -1.0}),
+    ("hat-2", {"hat_x": 1.0, "hat_y": 0.0}),
+    ("hat-3", {"hat_x": 1.0, "hat_y": 1.0}),
+    ("hat-4", {"hat_x": 0.0, "hat_y": 1.0}),
+    ("hat-5", {"hat_x": -1.0, "hat_y": 1.0}),
+    ("hat-6", {"hat_x": -1.0, "hat_y": 0.0}),
+    ("hat-7", {"hat_x": -1.0, "hat_y": -1.0}),
+)
+
+
+@dataclass(frozen=True)
+class XboxBluetoothFixture:
+    identity: Identity
+    descriptor: bytes
+    reports: dict[str, bytes]
+
+
+def load_xbox_bluetooth_fixture(
+    path: pathlib.Path = XBOX_BLUETOOTH_FIXTURE_PATH,
+) -> XboxBluetoothFixture:
+    descriptor = b""
+    reports: dict[str, bytes] = {}
+    for line in path.read_text().splitlines():
+        trimmed = line.strip()
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        name, _, rest = trimmed.partition(":")
+        name = name.strip()
+        data = bytes.fromhex(rest.replace(" ", ""))
+        if name == "descriptor":
+            descriptor = data
+        else:
+            reports[name] = data
+    if not descriptor or "neutral" not in reports:
+        raise ValueError(f"incomplete Xbox Bluetooth fixture: {path}")
+    return XboxBluetoothFixture(
+        identity=Identity(wire.BUS_BLUETOOTH, 0x045E, 0x0B13, 0x0100, "Xbox Wireless Controller"),
+        descriptor=descriptor,
+        reports=reports,
+    )

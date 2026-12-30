@@ -2,6 +2,7 @@
 """Shared serial-console guest harness for integration and performance runners."""
 
 from __future__ import annotations
+
 # Imported support must not leave source-adjacent bytecode caches.
 __import__("sys").dont_write_bytecode = True
 
@@ -61,9 +62,7 @@ def require_host_fast_paths(transcript: str) -> None:
     """Refuse a boot whose kernel turned a host fast path off."""
     for line in transcript.splitlines():
         if any(warning in line for warning in DISABLED_FAST_PATH_WARNINGS):
-            raise RuntimeError(
-                f"the guest kernel turned a host fast path off: {line.strip()}"
-            )
+            raise RuntimeError(f"the guest kernel turned a host fast path off: {line.strip()}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -99,9 +98,7 @@ def core_class_prefix(core_class: str) -> list[str]:
     if core_class == "performance":
         return []
     if sys.platform != "darwin" or not os.path.exists(TASKPOLICY):
-        raise RuntimeError(
-            "efficiency-core measurement requires Darwin's taskpolicy"
-        )
+        raise RuntimeError("efficiency-core measurement requires Darwin's taskpolicy")
     return [TASKPOLICY, "-c", "background"]
 
 
@@ -140,9 +137,7 @@ def emulator_arguments(
     if init_path is not None and guest_files:
         raise ValueError("a guest boots either its own init or guest files")
     direct_boot = (
-        ("root=/dev/ubda", "rootfstype=erofs", f"init={init_path}")
-        if init_path is not None
-        else ()
+        ("root=/dev/ubda", "rootfstype=erofs", f"init={init_path}") if init_path is not None else ()
     )
     arguments = [
         *core_class_prefix(core_class),
@@ -179,9 +174,7 @@ def validate_payload_path(path: str) -> None:
         raise ValueError(f"invalid guest payload path {path!r}")
     for hidden in HIDDEN_PAYLOAD_ROOTS:
         if path == hidden or path.startswith(hidden + "/"):
-            raise ValueError(
-                f"guest payload {path!r} would be hidden by {hidden}"
-            )
+            raise ValueError(f"guest payload {path!r} would be hidden by {hidden}")
 
 
 def session_parameters(
@@ -355,9 +348,7 @@ def remove_emulator_run_directories(process_id: int) -> None:
 
 def create_swap_image(value: str) -> pathlib.Path:
     """Create a per-guest sparse raw disk without allocating its data blocks."""
-    descriptor, name = tempfile.mkstemp(
-        prefix=f"uml-ltp-swap-{os.getpid()}-", suffix=".img"
-    )
+    descriptor, name = tempfile.mkstemp(prefix=f"uml-ltp-swap-{os.getpid()}-", suffix=".img")
     try:
         os.ftruncate(descriptor, size_bytes(value))
     except BaseException:
@@ -499,6 +490,131 @@ def exit_queue(process_id: int) -> select.kqueue | None:
     return queue
 
 
+# The line the guest kernel prints once its run is over (arch/um/os-Darwin),
+# after which the launcher stops its devices and leaves the process.
+EMULATOR_STOP_LINE = b"Darwin UML stopped:"
+# How long an emulator that printed its stop line has to leave before its
+# state decides what it is doing. The launcher's own stop waits are shorter:
+# the host GPU's quiesce is at most ten seconds.
+EXIT_STUCK_SECONDS = 10.0
+# The executables whose exit is watched, by the start of their file names.
+EMULATOR_PROGRAMS = ("uml-darwin",)
+# Emulators whose exit this process saw stuck.
+STUCK_EXIT_PIDS: set[int] = set()
+
+
+class EmulatorExitStuck(RuntimeError):
+    """An emulator printed its stop line and stays in the kernel's exit.
+
+    It is not a guest failure and not a timeout of the test: the process is
+    in ``ps`` state E, no signal reaches it, and what it holds, a device
+    connection included, stays held until the host restarts. Nothing else
+    may start on that host meanwhile, and nothing here sends it a signal."""
+
+
+def process_states() -> list[tuple[int, int, str, str]]:
+    """Return ``(pid, parent pid, state, executable)`` of every process."""
+    completed = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,stat=,comm="],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    states = []
+    for line in completed.stdout.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) == 4 and fields[0].isdigit() and fields[1].isdigit():
+            states.append((int(fields[0]), int(fields[1]), fields[2], fields[3]))
+    return states
+
+
+def process_state(process_id: int) -> str:
+    """Return the ``ps`` state of ``process_id``, empty once it is gone."""
+    completed = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(process_id)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return completed.stdout.strip()
+
+
+def exiting(state: str) -> bool:
+    """Whether ``ps`` state ``state`` is a process trying to exit."""
+    return "E" in state
+
+
+def refuse_beside_stuck_exit(wait_seconds: float | None = None) -> None:
+    """Raise EmulatorExitStuck while an emulator's exit is stuck on this host.
+
+    A process that left its run cannot be started again beside: it holds what
+    the next guest needs. The ones to find are the ones this process saw, and
+    any emulator that stays in state E for ``wait_seconds`` (a normal exit
+    takes a moment in that state too), whether or not its parent is still
+    there. It is the same process that must stay: one that leaves the state
+    and another that enters it are two exits, each of them normal."""
+    wait = EXIT_STUCK_SECONDS if wait_seconds is None else wait_seconds
+    for process_id in sorted(STUCK_EXIT_PIDS):
+        if process_alive(process_id):
+            raise EmulatorExitStuck(
+                f"emulator {process_id} is still in the kernel's exit; "
+                "restart this host before starting another guest"
+            )
+    first_seen: dict[int, float] = {}
+    while True:
+        now = time.monotonic()
+        in_exit = {
+            process_id: state
+            for process_id, _parent, state, program in process_states()
+            if exiting(state) and emulator_program(program)
+        }
+        first_seen = {process_id: first_seen.get(process_id, now) for process_id in in_exit}
+        if not in_exit:
+            return
+        for process_id, state in in_exit.items():
+            if now - first_seen[process_id] >= wait:
+                STUCK_EXIT_PIDS.add(process_id)
+                raise EmulatorExitStuck(
+                    f"emulator {process_id} has been in state {state} for "
+                    f"{wait:g} s; restart this host before starting another guest"
+                )
+        time.sleep(0.5)
+
+
+def require_not_in_exit(process_id: int, when: str) -> None:
+    """Raise EmulatorExitStuck when ``process_id`` is in state E, and record
+    it so that nothing else starts on this host.
+
+    For a caller that waited for a process it stopped and found it still
+    there: one in the kernel's exit cannot be signalled, and the kill that
+    follows would only wait out its own bound."""
+    state = process_state(process_id)
+    if not exiting(state):
+        return
+    STUCK_EXIT_PIDS.add(process_id)
+    raise EmulatorExitStuck(
+        f"emulator {process_id} is in state {state} {when}; "
+        "restart this host before starting another guest"
+    )
+
+
+def emulator_program(program: str) -> bool:
+    """Whether ``ps`` names an emulator executable. A process in the kernel's
+    exit has lost its path, and ``ps`` shows its name in parentheses."""
+    return pathlib.PurePath(program.strip("()")).name.startswith(EMULATOR_PROGRAMS)
+
+
+def process_alive(process_id: int) -> bool:
+    try:
+        os.kill(process_id, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class ConsoleProcess:
     """One emulator process driven through its serial console.
 
@@ -535,9 +651,13 @@ class ConsoleProcess:
     _host_transcript: bytes | bytearray = b""
     _terminal: int | None = None
     _exit_queue: select.kqueue | None = None
+    _exit_stuck = False
 
-    # How long a guest has to exit after SIGTERM before it is killed.
-    STOP_GRACE_SECONDS = 2.0
+    # How long a guest has to exit after SIGTERM before it is killed. The
+    # launcher answers SIGTERM by settling the host's GPU work for up to five
+    # seconds before it ends, and a kill that lands in that settle leaves
+    # the work open, so the grace is twice that.
+    STOP_GRACE_SECONDS = 10.0
     KILL_WAIT_SECONDS = 30.0
     # How long a watchdog has to exit once its lifeline is closed.
     WATCHDOG_WAIT_SECONDS = 30.0
@@ -551,6 +671,7 @@ class ConsoleProcess:
         console_sink: BinaryIO | None = None,
         separate_host_output: bool = False,
     ) -> None:
+        refuse_beside_stuck_exit()
         self._transcript = bytearray()
         self._host_transcript = bytearray()
         self._separate_host_output = separate_host_output
@@ -676,8 +797,7 @@ class ConsoleProcess:
         begin = f"__UML_COMMAND_BEGIN_{token}__"
         end = f"__UML_COMMAND_END_{token}__"
         wrapped = (
-            f"{preamble}printf '\\n{begin}\\n'; {command}; rc=$?; "
-            f"printf '\\n{end}:%s\\n' \"$rc\"\n"
+            f"{preamble}printf '\\n{begin}\\n'; {command}; rc=$?; printf '\\n{end}:%s\\n' \"$rc\"\n"
         )
         start = len(self._transcript)
         if single_write:
@@ -698,9 +818,7 @@ class ConsoleProcess:
         try:
             match = self._read_until(marker_pattern(end), timeout_seconds, start)
         except TimeoutError as error:
-            raise CommandTimeout(
-                str(error), output(bytes(self._transcript[start:]))
-            ) from error
+            raise CommandTimeout(str(error), output(bytes(self._transcript[start:]))) from error
         return CommandResult(
             marker_status(match),
             output(bytes(self._transcript[start : match.start()])),
@@ -719,13 +837,11 @@ class ConsoleProcess:
         result = self.run_command(command, timeout_seconds)
         if result.return_code != 0:
             raise RuntimeError(
-                f"guest command failed ({result.return_code}): {command}\n"
-                f"{result.output}"
+                f"guest command failed ({result.return_code}): {command}\n{result.output}"
             )
         if expected is not None and result.output.strip() != expected:
             raise RuntimeError(
-                f"guest command {command!r} returned {result.output!r}, "
-                f"expected {expected!r}"
+                f"guest command {command!r} returned {result.output!r}, expected {expected!r}"
             )
         return result.output
 
@@ -736,9 +852,7 @@ class ConsoleProcess:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            readable, _, _ = select.select(
-                self._readable(), [], [], min(remaining, 0.25)
-            )
+            readable, _, _ = select.select(self._readable(), [], [], min(remaining, 0.25))
             if readable:
                 self._drain()
         self._drain()
@@ -749,8 +863,11 @@ class ConsoleProcess:
         what an emulator killed outright left."""
         try:
             if self._process.poll() is None:
+                self._require_exit_not_stuck()
+            if self._process.poll() is None:
                 self._signal(signal.SIGTERM)
                 if not self.wait_for_exit(self.STOP_GRACE_SECONDS):
+                    self._require_stop_not_stuck()
                     self._signal(signal.SIGKILL)
                     self._process.wait(timeout=self.KILL_WAIT_SECONDS)
         except KeyboardInterrupt:
@@ -773,6 +890,46 @@ class ConsoleProcess:
                 if self._process.poll() is not None:
                     remove_emulator_run_directories(self._process.pid)
 
+    def _printed_stop_line(self) -> bool:
+        self._drain()
+        return EMULATOR_STOP_LINE in self._transcript or EMULATOR_STOP_LINE in self._host_transcript
+
+    def _require_exit_not_stuck(self) -> None:
+        """Raise EmulatorExitStuck for an emulator that printed its stop line
+        and stays in state E.
+
+        The process has ended its run, so it is given ``EXIT_STUCK_SECONDS``
+        to leave and no signal; one still running afterwards in any other
+        state is stopped as before."""
+        if not self._printed_stop_line():
+            return
+        if self.wait_for_exit(EXIT_STUCK_SECONDS):
+            return
+        state = process_state(self._process.pid)
+        if exiting(state):
+            self._exit_stuck = True
+            STUCK_EXIT_PIDS.add(self._process.pid)
+            raise EmulatorExitStuck(
+                f"emulator {self._process.pid} printed its stop line and has been in "
+                f"state {state} for {EXIT_STUCK_SECONDS:g} s; restart this host "
+                "before starting another guest"
+            )
+
+    def _require_stop_not_stuck(self) -> None:
+        """Raise EmulatorExitStuck for an emulator that was asked to stop and,
+        when the grace is over, is in state E: its own end cannot leave the
+        host's device, no signal reaches it, and the kill that follows would
+        only wait out its bound."""
+        try:
+            require_not_in_exit(
+                self._process.pid,
+                f"{self.STOP_GRACE_SECONDS:g} s after it was asked to stop",
+            )
+        except EmulatorExitStuck:
+            # Nothing is sent to it from here on, the watchdog's included.
+            self._exit_stuck = True
+            raise
+
     def _release_lifeline(self) -> None:
         """Stand the watchdog down if the emulator has exited, close the
         lifeline and reap the watchdog. An emulator still running, because
@@ -782,7 +939,9 @@ class ConsoleProcess:
         if lifeline is None:
             return
         try:
-            if self._process.poll() is not None:
+            # An exit that is stuck is already ended: nothing the watchdog
+            # could send reaches it, so it sends nothing.
+            if self._process.poll() is not None or self._exit_stuck:
                 os.write(lifeline, LIFELINE_STAND_DOWN)
         except OSError:
             pass  # the watchdog saw the exit first and has gone
@@ -853,8 +1012,7 @@ class ConsoleProcess:
             written = 0
         if written != len(payload):
             raise RuntimeError(
-                f"guest console accepted {written} of {len(payload)} bytes "
-                "in one write"
+                f"guest console accepted {written} of {len(payload)} bytes in one write"
             )
 
     def _read_until(
@@ -874,17 +1032,11 @@ class ConsoleProcess:
                 if match is not None:
                     return match
                 self._exited_without_output()
-                raise RuntimeError(
-                    f"guest exited with status {self._process.returncode}"
-                )
+                raise RuntimeError(f"guest exited with status {self._process.returncode}")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(
-                    f"guest operation exceeded {timeout_seconds:g}s"
-                )
-            readable, _, _ = select.select(
-                self._readable(), [], [], min(remaining, 0.25)
-            )
+                raise TimeoutError(f"guest operation exceeded {timeout_seconds:g}s")
+            readable, _, _ = select.select(self._readable(), [], [], min(remaining, 0.25))
             if readable:
                 self._drain()
 
@@ -987,9 +1139,7 @@ class Guest(ConsoleProcess):
         separate_host_output: bool = False,
     ) -> None:
         if init_shell == overlay_shell:
-            raise ValueError(
-                "a guest boots exactly one of init_shell or overlay_shell"
-            )
+            raise ValueError("a guest boots exactly one of init_shell or overlay_shell")
         self._swap_path: pathlib.Path | None = None
         self._staging: pathlib.Path | None = None
         self._core_class = core_class
@@ -1004,12 +1154,8 @@ class Guest(ConsoleProcess):
             )
             self._swap_path = create_swap_image(swap_size) if swap_size else None
             cleanup_stale_guest_files()
-            self._staging = pathlib.Path(
-                tempfile.mkdtemp(prefix=f"{STAGING_PREFIX}{os.getpid()}-")
-            )
-            guest_files = stage_guest_files(
-                self._staging, session, payloads, root_type
-            )
+            self._staging = pathlib.Path(tempfile.mkdtemp(prefix=f"{STAGING_PREFIX}{os.getpid()}-"))
+            guest_files = stage_guest_files(self._staging, session, payloads, root_type)
             super().__init__(
                 emulator_arguments(
                     emulator,
@@ -1033,18 +1179,12 @@ class Guest(ConsoleProcess):
     def boot_to_shell(self, timeout_seconds: float = BOOT_TIMEOUT_SECONDS) -> None:
         """Reach the root shell the session starts."""
         ready = self._read_until(
-            re.compile(
-                console_text(f"{SESSION_READY_MARKER}/bin/sh")
-                + _KERNEL_LINES
-                + rb"\r?\n"
-            ),
+            re.compile(console_text(f"{SESSION_READY_MARKER}/bin/sh") + _KERNEL_LINES + rb"\r?\n"),
             timeout_seconds,
         )
         # The search starts on the marker's line feed: a pattern's ``^`` does
         # not match where a search starts.
-        self._read_until(
-            re.compile(ROOT_PROMPT), timeout_seconds, ready.end() - 1
-        )
+        self._read_until(re.compile(ROOT_PROMPT), timeout_seconds, ready.end() - 1)
         # Every vCPU's carrier has come up by the time the session runs.
         require_host_fast_paths(self.output())
         require_host_fast_paths(self.host_output())
@@ -1056,26 +1196,30 @@ class Guest(ConsoleProcess):
         self,
         timeout_seconds: float = BOOT_TIMEOUT_SECONDS,
         command: str = "reboot -f",
+        *,
+        sample_report: pathlib.Path,
     ) -> None:
         """Restart the guest and reach the root shell of its next boot.
 
         The launcher boots a guest that restarts itself again in the same
         emulator process, so the console, the process and its ID carry on and
         only the guest is new."""
+        from launcher_sample import sample_launcher
+
         start = len(self._transcript)
         self._write(f"sync; {command}\n")
-        ready = self._read_until(
-            re.compile(
-                console_text(f"{SESSION_READY_MARKER}/bin/sh")
-                + _KERNEL_LINES
-                + rb"\r?\n"
-            ),
-            timeout_seconds,
-            start,
-        )
-        self._read_until(
-            re.compile(ROOT_PROMPT), timeout_seconds, ready.end() - 1
-        )
+        try:
+            ready = self._read_until(
+                re.compile(
+                    console_text(f"{SESSION_READY_MARKER}/bin/sh") + _KERNEL_LINES + rb"\r?\n"
+                ),
+                timeout_seconds,
+                start,
+            )
+            self._read_until(re.compile(ROOT_PROMPT), timeout_seconds, ready.end() - 1)
+        except TimeoutError:
+            sample_launcher(self._process, sample_report)
+            raise
 
     def shutdown(self, timeout_seconds: float = 30) -> bool:
         """Request an orderly halt and wait for the emulator to exit."""

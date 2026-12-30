@@ -8,11 +8,13 @@ __import__("sys").dont_write_bytecode = True
 
 import argparse
 import json
-import os
 import re
 import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+import tracked_tree  # noqa: E402
 
 
 class JsonObject(list[tuple[str, Any]]):
@@ -137,33 +139,25 @@ def validate(path: Path) -> list[str]:
     try:
         parsed = json.loads(source, object_pairs_hook=JsonObject)
     except json.JSONDecodeError as error:
-        return [
-            f"{path}:{error.lineno}:{error.colno}: invalid JSON: {error.msg}"
-        ]
-    return [
-        f"{path}: duplicate JSON member at {member}"
-        for member in duplicate_paths(parsed)
-    ]
+        return [f"{path}:{error.lineno}:{error.colno}: invalid JSON: {error.msg}"]
+    return [f"{path}: duplicate JSON member at {member}" for member in duplicate_paths(parsed)]
 
 
 def maintained_inputs(source_root: Path) -> list[Path]:
-    inputs: list[Path] = []
-    for directory, directories, files in os.walk(source_root):
-        current = Path(directory)
-        if current == source_root:
-            directories[:] = sorted(
-                name
-                for name in directories
-                if name not in EXCLUDED_ROOT_DIRECTORIES
-            )
-        else:
-            directories[:] = sorted(
-                name for name in directories if name != "__pycache__"
-            )
-        for name in sorted(files):
-            if Path(name).suffix.lower() in {".json", ".jsonc"}:
-                inputs.append(current / name)
-    return sorted(inputs)
+    """The JSON the repository holds: the files Git lists, not what a checkout also keeps.
+
+    An ignored `.vscode/settings.json` or the JSON of a build directory is no
+    first-party input, so a checkout that has them judges as a clean one does.
+    """
+    return [
+        source_root / relative
+        for relative in tracked_tree.files(
+            source_root,
+            pruned_names=("__pycache__",),
+            pruned_top=EXCLUDED_ROOT_DIRECTORIES,
+        )
+        if relative.suffix.lower() in {".json", ".jsonc"}
+    ]
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -172,10 +166,7 @@ def parse_arguments() -> argparse.Namespace:
     selection.add_argument(
         "--source-root",
         type=Path,
-        help=(
-            "scan maintained inputs while excluding build, external, "
-            "and Linux trees"
-        ),
+        help=("scan maintained inputs while excluding build, external, and Linux trees"),
     )
     selection.add_argument(
         "--input",
@@ -192,8 +183,7 @@ def main() -> int:
         source_root = arguments.source_root.resolve()
         if not source_root.is_dir():
             print(
-                f"JSON input policy: source root is not a directory: "
-                f"{source_root}",
+                f"JSON input policy: source root is not a directory: {source_root}",
                 file=sys.stderr,
             )
             return 2

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 from __future__ import annotations
+
 # Standalone runners must not leave source-adjacent bytecode caches.
 __import__("sys").dont_write_bytecode = True
 
@@ -30,8 +31,10 @@ import run_gpu_guest  # noqa: E402
 # running other work at many times its core count such a step takes seconds,
 # so a short bound measures the host's load rather than the code. This one
 # only separates a wedged run from a slow one, and is the only time anything
-# here waits on: every step otherwise proceeds on its own signal.
-WEDGE_BOUND_SECONDS = 120
+# here waits on: every step otherwise proceeds on its own signal. It is half
+# the file's CTest TIMEOUT, so that a wedged step ends with its own message
+# and has time to stop its emulator.
+WEDGE_BOUND_SECONDS = 60
 
 
 def boot_file_pairs(
@@ -46,9 +49,24 @@ def boot_file_pairs(
         root_device,
         rootfs_type,
     )
-    return run_gpu_guest.guest_file_arguments(
-        Path("/artifacts/boot-files"), files, caller_files
-    )
+    return run_gpu_guest.guest_file_arguments(Path("/artifacts/boot-files"), files, caller_files)
+
+
+def connect_serial(path: Path, run_ended: threading.Event) -> socket.socket:
+    """Attach to the relay's socket. The path appears with its bind(), before
+    it listens: a connection is refused until it does."""
+    deadline = time.monotonic() + WEDGE_BOUND_SECONDS
+    while True:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(WEDGE_BOUND_SECONDS)
+        try:
+            client.connect(str(path))
+            return client
+        except (FileNotFoundError, ConnectionRefusedError):
+            client.close()
+            if run_ended.is_set() or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
 
 
 class GpuGuestSafetyTests(unittest.TestCase):
@@ -90,14 +108,17 @@ class GpuGuestSafetyTests(unittest.TestCase):
             },
         )
         self.assertIn(
-            ["/payload/usr/local/libexec/uml-session",
-             str(run_gpu_guest.SESSION_SCRIPT)],
+            ["/payload/usr/local/libexec/uml-session", str(run_gpu_guest.SESSION_SCRIPT)],
             guest_files,
         )
         with self.assertRaisesRegex(run_gpu_guest.SafetyError, "no /boot.env"):
             run_gpu_guest.build_command(
-                Path("/bin/echo"), Path("/tmp/rootfs.erofs"), "8G",
-                "multi-user.target", [], [],
+                Path("/bin/echo"),
+                Path("/tmp/rootfs.erofs"),
+                "8G",
+                "multi-user.target",
+                [],
+                [],
             )
 
     def test_ext4_lower_is_attached_block_read_only(self) -> None:
@@ -123,9 +144,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
             ],
         )
         for device in ("ubda", "/dev/ubda 1", ""):
-            with self.subTest(device=device), self.assertRaises(
-                run_gpu_guest.SafetyError
-            ):
+            with self.subTest(device=device), self.assertRaises(run_gpu_guest.SafetyError):
                 run_gpu_guest.boot_parameters(device, "ext4")
 
         script = run_gpu_guest.make_test_script(
@@ -134,9 +153,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
             lower_filesystem_type="ext4",
             root_device="/dev/ubda",
         )
-        self.assertIn(
-            'findmnt -n -o FSTYPE -T /.uml-lower)" ext4', script
-        )
+        self.assertIn('findmnt -n -o FSTYPE -T /.uml-lower)" ext4', script)
         self.assertIn('blockdev --getro /dev/ubda)" 1', script)
 
     def test_virtio_console_socket_is_forwarded_to_the_emulator(self) -> None:
@@ -150,15 +167,12 @@ class GpuGuestSafetyTests(unittest.TestCase):
             virtio_console_socket=Path("/tmp/uml-hvc0.sock"),
         )
         self.assertIn(
-            "--virtio-console-socket="
-            f"{Path('/tmp/uml-hvc0.sock').resolve()}",
+            f"--virtio-console-socket={Path('/tmp/uml-hvc0.sock').resolve()}",
             command,
         )
 
     def test_console_socket_paths_must_be_distinct(self) -> None:
-        with self.assertRaisesRegex(
-            run_gpu_guest.SafetyError, "must be different"
-        ):
+        with self.assertRaisesRegex(run_gpu_guest.SafetyError, "must be different"):
             run_gpu_guest.validate_console_socket_paths(
                 Path("/tmp/uml-console.sock"),
                 Path("/tmp/uml-console.sock"),
@@ -171,17 +185,13 @@ class GpuGuestSafetyTests(unittest.TestCase):
             rootfs.chmod(0o444)
             run_gpu_guest.validate_rootfs_path(rootfs, "ext4")
             rootfs.chmod(0o644)
-            with self.assertRaisesRegex(
-                run_gpu_guest.SafetyError, "host write permission"
-            ):
+            with self.assertRaisesRegex(run_gpu_guest.SafetyError, "host write permission"):
                 run_gpu_guest.validate_rootfs_path(rootfs, "ext4")
 
             run_gpu_guest.validate_rootfs_path(rootfs, "erofs")
 
     def test_unknown_lower_filesystem_is_rejected(self) -> None:
-        with self.assertRaisesRegex(
-            run_gpu_guest.SafetyError, "unsupported root filesystem type"
-        ):
+        with self.assertRaisesRegex(run_gpu_guest.SafetyError, "unsupported root filesystem type"):
             run_gpu_guest.build_command(
                 Path("/bin/echo"),
                 Path("/tmp/rootfs.unknown"),
@@ -234,13 +244,9 @@ class GpuGuestSafetyTests(unittest.TestCase):
                 "UML_SESSION_CONTAINER_STATE=tmpfs",
             ],
         )
-        self.assertEqual(
-            files[run_gpu_guest.TEST_SCRIPT_GUEST_PATH], (script.encode(), 0o755)
-        )
+        self.assertEqual(files[run_gpu_guest.TEST_SCRIPT_GUEST_PATH], (script.encode(), 0o755))
         unit = files[run_gpu_guest.TEST_UNIT_GUEST_PATH][0].decode()
-        self.assertIn(
-            f"ExecStart={run_gpu_guest.TEST_SCRIPT_GUEST_PATH}", unit
-        )
+        self.assertIn(f"ExecStart={run_gpu_guest.TEST_SCRIPT_GUEST_PATH}", unit)
         self.assertIn("Before=display-manager.service", unit)
         self.assertNotIn(run_gpu_guest.DOCKER_ARCHIVE_GUEST_PATH, files)
         # The session keeps container state out of the upper layer and the
@@ -248,9 +254,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
         session = run_gpu_guest.SESSION_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("/var/lib/docker /var/lib/containerd", session)
         for directory in ("/var/lib/docker", "/var/lib/containerd"):
-            self.assertIn(
-                f'findmnt -n -o FSTYPE -T {directory})" tmpfs', script
-            )
+            self.assertIn(f'findmnt -n -o FSTYPE -T {directory})" tmpfs', script)
         self.assertIn('findmnt -n -o FSTYPE -T /.uml-state)" tmpfs', script)
         for text in (script, unit):
             self.assertNotIn("getty@tty0.service", text)
@@ -260,32 +264,27 @@ class GpuGuestSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             payload = b"\x7fELFtest-payload"
-            files = run_gpu_guest.runner_guest_files(
-                "#!/bin/sh\n", "/dev/ubda", "erofs", payload
-            )
+            files = run_gpu_guest.runner_guest_files("#!/bin/sh\n", "/dev/ubda", "erofs", payload)
             caller = root / "caller-file"
             caller.write_text("caller", encoding="utf-8")
             pairs = run_gpu_guest.guest_file_arguments(
-                root / "boot-files", files,
+                root / "boot-files",
+                files,
                 [("/usr/local/libexec/caller", caller)],
             )
             self.assertFalse((root / "boot-files").exists())
             run_gpu_guest.write_guest_files(root / "boot-files", files)
             by_archive = dict(pairs)
-            self.assertEqual(
-                by_archive["/payload/usr/local/libexec/caller"], caller
-            )
+            self.assertEqual(by_archive["/payload/usr/local/libexec/caller"], caller)
             for guest_path, (contents, mode) in files.items():
-                archive = (
-                    guest_path if guest_path == "/boot.env"
-                    else "/payload" + guest_path
-                )
+                archive = guest_path if guest_path == "/boot.env" else "/payload" + guest_path
                 host = by_archive[archive]
                 self.assertEqual(host.read_bytes(), contents)
                 self.assertEqual(host.stat().st_mode & 0o777, mode)
             with self.assertRaisesRegex(run_gpu_guest.SafetyError, "twice"):
                 run_gpu_guest.guest_file_arguments(
-                    root, files,
+                    root,
+                    files,
                     [("/usr/local/a", caller), ("/usr/local/a", caller)],
                 )
 
@@ -294,9 +293,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
             host = Path(directory) / "launcher"
             host.write_text("#!/bin/sh\n", encoding="utf-8")
             self.assertEqual(
-                run_gpu_guest.parse_guest_file(
-                    f"/usr/local/libexec/launcher={host}"
-                ),
+                run_gpu_guest.parse_guest_file(f"/usr/local/libexec/launcher={host}"),
                 ("/usr/local/libexec/launcher", host.resolve()),
             )
             for value in (
@@ -309,9 +306,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
                 f"{run_gpu_guest.TEST_SCRIPT_GUEST_PATH}={host}",
                 f"/etc/uml-session.env={host}",
             ):
-                with self.subTest(value=value), self.assertRaises(
-                    run_gpu_guest.SafetyError
-                ):
+                with self.subTest(value=value), self.assertRaises(run_gpu_guest.SafetyError):
                     run_gpu_guest.parse_guest_file(value)
 
     def test_dry_run_prints_the_command_and_writes_nothing(self) -> None:
@@ -323,12 +318,19 @@ class GpuGuestSafetyTests(unittest.TestCase):
             launcher.write_text("#!/bin/sh\n", encoding="utf-8")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                status = run_gpu_guest.main([
-                    "--emulator", "/bin/echo", "--rootfs", str(rootfs),
-                    "--artifact-root", str(root / "artifacts"),
-                    "--guest-file", f"/usr/local/libexec/launcher={launcher}",
-                    "--dry-run",
-                ])
+                status = run_gpu_guest.main(
+                    [
+                        "--emulator",
+                        "/bin/echo",
+                        "--rootfs",
+                        str(rootfs),
+                        "--artifact-root",
+                        str(root / "artifacts"),
+                        "--guest-file",
+                        f"/usr/local/libexec/launcher={launcher}",
+                        "--dry-run",
+                    ]
+                )
             self.assertEqual(status, 0)
             self.assertIn(
                 f"--guest-file=/payload/usr/local/libexec/launcher={launcher.resolve()}",
@@ -353,9 +355,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
             self.assertNotEqual(staged.arguments[0], mode_only.arguments[0])
             staged.write()
             for argument in staged.arguments:
-                guest, host = run_gpu_guest.parse_guest_file(
-                    argument.removeprefix("--guest-file=")
-                )
+                guest, host = run_gpu_guest.parse_guest_file(argument.removeprefix("--guest-file="))
                 contents, mode = staged.files[host]
                 self.assertEqual(host.read_bytes(), contents)
                 self.assertEqual(host.stat().st_mode & 0o777, mode)
@@ -369,8 +369,9 @@ class GpuGuestSafetyTests(unittest.TestCase):
                 run_gpu_guest.TEST_SCRIPT_GUEST_PATH,
                 run_gpu_guest.SESSION_GUEST_PATH,
             ):
-                with self.subTest(guest_path=guest_path), self.assertRaises(
-                    run_gpu_guest.SafetyError
+                with (
+                    self.subTest(guest_path=guest_path),
+                    self.assertRaises(run_gpu_guest.SafetyError),
                 ):
                     staged.add(guest_path, b"")
 
@@ -378,9 +379,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
         files = run_gpu_guest.runner_guest_files(None, "/dev/ubda1", "ext4")
         self.assertEqual(list(files), [run_gpu_guest.BOOT_PARAMETERS_GUEST_PATH])
         self.assertEqual(
-            files[run_gpu_guest.BOOT_PARAMETERS_GUEST_PATH][0]
-            .decode()
-            .splitlines(),
+            files[run_gpu_guest.BOOT_PARAMETERS_GUEST_PATH][0].decode().splitlines(),
             [
                 "UML_BOOT_ROOT=/dev/ubda1",
                 "UML_BOOT_ROOT_TYPE=ext4",
@@ -399,9 +398,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
             pairs,
             rootfs_type="ext4",
         )
-        self.assertFalse(
-            any(argument.startswith("systemd.wants=") for argument in command)
-        )
+        self.assertFalse(any(argument.startswith("systemd.wants=") for argument in command))
         with self.assertRaises(run_gpu_guest.SafetyError):
             run_gpu_guest.runner_guest_files(None, "/dev/ubda", "erofs", b"x")
 
@@ -410,9 +407,11 @@ class GpuGuestSafetyTests(unittest.TestCase):
             ["--no-auto-poweroff", "--command", "true"],
             [],
         ):
-            with self.subTest(extra=extra), contextlib.redirect_stderr(
-                io.StringIO()
-            ), self.assertRaises(SystemExit):
+            with (
+                self.subTest(extra=extra),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
                 run_gpu_guest.parse_arguments(["--image-init", *extra])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -421,12 +420,23 @@ class GpuGuestSafetyTests(unittest.TestCase):
             rootfs.chmod(0o444)
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                status = run_gpu_guest.main([
-                    "--emulator", "/bin/echo", "--rootfs", str(rootfs),
-                    "--rootfs-type", "ext4", "--root-device", "/dev/ubda1",
-                    "--artifact-root", str(root / "artifacts"),
-                    "--image-init", "--no-auto-poweroff", "--dry-run",
-                ])
+                status = run_gpu_guest.main(
+                    [
+                        "--emulator",
+                        "/bin/echo",
+                        "--rootfs",
+                        str(rootfs),
+                        "--rootfs-type",
+                        "ext4",
+                        "--root-device",
+                        "/dev/ubda1",
+                        "--artifact-root",
+                        str(root / "artifacts"),
+                        "--image-init",
+                        "--no-auto-poweroff",
+                        "--dry-run",
+                    ]
+                )
             self.assertEqual(status, 0)
             self.assertNotIn("uml-session", output.getvalue())
             self.assertNotIn(run_gpu_guest.TEST_UNIT, output.getvalue())
@@ -450,13 +460,11 @@ class GpuGuestSafetyTests(unittest.TestCase):
         self.assertIn('cat "$docker_hello_world_output"', script)
         self.assertIn("trap docker_hello_world_cleanup EXIT HUP INT TERM", script)
         self.assertIn(
-            'timeout 10 docker rm -f \\\n'
-            '        "$docker_hello_world_container"',
+            'timeout 10 docker rm -f \\\n        "$docker_hello_world_container"',
             script,
         )
         self.assertIn(
-            'timeout 10 docker image rm -f \\\n'
-            '        "$docker_hello_world_image"',
+            'timeout 10 docker image rm -f \\\n        "$docker_hello_world_image"',
             script,
         )
         self.assertNotIn("docker pull", script)
@@ -472,9 +480,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
         # archives are made at one pinned time: a second boundary between
         # them is not a difference in the archive.
         with mock.patch.object(run_gpu_guest.time, "time", return_value=1e9):
-            files = run_gpu_guest.runner_guest_files(
-                script, "/dev/ubda", "erofs", payload
-            )
+            files = run_gpu_guest.runner_guest_files(script, "/dev/ubda", "erofs", payload)
             expected_archive = run_gpu_guest.make_docker_rootfs_archive(payload)
         archive_bytes, mode = files[run_gpu_guest.DOCKER_ARCHIVE_GUEST_PATH]
         self.assertEqual(mode, 0o644)
@@ -493,25 +499,18 @@ class GpuGuestSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             payload = Path(directory) / "hello"
             payload.write_bytes(b"not an ELF")
-            with self.assertRaisesRegex(
-                run_gpu_guest.SafetyError, "is not an ELF file"
-            ):
+            with self.assertRaisesRegex(run_gpu_guest.SafetyError, "is not an ELF file"):
                 run_gpu_guest.load_docker_hello_world(payload)
 
     def test_integration_graph_builds_and_passes_the_local_payload(self) -> None:
         source = INTEGRATION_CMAKE.read_text(encoding="utf-8")
+        normalized = " ".join(source.split()).replace("( ", "(").replace(" )", ")")
         # Every guest payload joins integration-test-binaries.
+        self.assertIn("add_dependencies(integration-test-binaries uml-${NAME})", normalized)
         self.assertIn(
-            "add_dependencies(integration-test-binaries uml-${NAME})", source
+            "uml_add_guest_payload(UML_DOCKER_HELLO_WORLD docker-hello-world ", normalized
         )
-        self.assertIn(
-            "uml_add_guest_payload(UML_DOCKER_HELLO_WORLD docker-hello-world\n",
-            source,
-        )
-        self.assertIn(
-            "--docker-hello-world-binary ${UML_DOCKER_HELLO_WORLD}",
-            source,
-        )
+        self.assertIn("--docker-hello-world-binary ${UML_DOCKER_HELLO_WORLD}", normalized)
         # Ordinary acceptance must never reach a registry; the offline smoke
         # imports a locally built payload instead. A registry pull is allowed
         # only behind the external-network opt-in, so scope the prohibition to
@@ -525,11 +524,147 @@ class GpuGuestSafetyTests(unittest.TestCase):
         self.assertNotIn("docker pull", unconditional)
         self.assertIn("docker run --rm hello-world", opt_in)
 
+    def run_command_steps(self, commands: list[str], status: int = 0, *parameters: str) -> str:
+        """What the guest's command steps print, then their status and command.
+
+        The commands see ``parameters`` as $1 and on."""
+        steps = run_gpu_guest.command_steps(commands)
+        return subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                f'set -u\nstatus={status}\n{steps}\necho "status=$status command=$command"',
+                "sh",
+                *parameters,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=WEDGE_BOUND_SECONDS,
+            check=True,
+        ).stdout
+
     def test_test_script_stops_at_the_first_failed_command(self) -> None:
-        script = run_gpu_guest.make_test_script(
-            ["false", "true"], auto_poweroff=True
+        with tempfile.TemporaryDirectory() as directory:
+            later = Path(directory) / "later"
+            output = self.run_command_steps(
+                ["true", "false\necho after-the-failure", 'touch "$1"'], 0, str(later)
+            )
+            self.assertEqual(output, "status=1 command=2\n")
+            self.assertFalse(later.exists())
+
+            # A failed root-overlay check runs no command.
+            output = self.run_command_steps(['touch "$1"'], 1, str(later))
+            self.assertEqual(output, "status=1 command=0\n")
+            self.assertFalse(later.exists())
+
+        self.assertEqual(self.run_command_steps(["true", ":"]), "status=0 command=2\n")
+        # An expansion error ends its command, not the guard.
+        output = self.run_command_steps(["true", 'echo "$no_such_variable"', "true"])
+        self.assertRegex(output, r"\Astatus=[1-9][0-9]* command=2\n\Z")
+
+    def test_test_script_names_the_failed_command(self) -> None:
+        script = run_gpu_guest.make_test_script(["false", "true"], auto_poweroff=True)
+        self.assertIn(run_gpu_guest.command_steps(["false", "true"]), script)
+        self.assertIn(f'echo "{run_gpu_guest.FAIL_MARKER} status=$status command=$command"', script)
+        subprocess.run(["/bin/sh", "-n"], input=script, text=True, check=True)
+        self.assertRegex(
+            run_gpu_guest.make_test_script(["true"], auto_poweroff=True, docker_hello_world=True),
+            r"command=2\n    \(\n        set -e\ndocker_hello_world_image=",
         )
-        self.assertIn("    (\n        set -e\nfalse\ntrue\n    )", script)
+
+    def test_verification_failure_names_the_failed_command(self) -> None:
+        commands = [
+            "true",
+            "systemctl is-enabled --quiet getty@tty0.service",
+            "timeout 30 sh -c 'until true\ndo\n    sleep 1\ndone'",
+        ]
+        console = (
+            "[   12.000000][    T1] systemd[1]: Starting a unit...\r\n"
+            f"{run_gpu_guest.FAIL_MARKER} status=1 command=2\r\n"
+            "UML_GPU_OVERLAY_TEST: requesting normal poweroff\r\n"
+        )
+        self.assertEqual(
+            run_gpu_guest.verification_failure(console, commands),
+            "command 2 of 3 exited with status 1: systemctl is-enabled --quiet getty@tty0.service",
+        )
+        self.assertEqual(
+            run_gpu_guest.verification_failure(
+                f"{run_gpu_guest.FAIL_MARKER} status=124 command=3\n", commands
+            ),
+            "command 3 of 3 exited with status 124: timeout 30 sh -c 'until true do sleep 1 done'",
+        )
+        # The root-overlay checks print their own failures and run no command.
+        console = (
+            "overlay check failed: root filesystem type: ext4 != overlay\r\n"
+            "overlay check failed: lower filesystem is not read-only\r\n"
+            f"{run_gpu_guest.FAIL_MARKER} status=1\r\n"
+        )
+        self.assertEqual(
+            run_gpu_guest.verification_failure(console, commands),
+            "overlay check failed: root filesystem type: ext4 != overlay; "
+            "overlay check failed: lower filesystem is not read-only",
+        )
+        self.assertEqual(
+            run_gpu_guest.verification_failure(f"{run_gpu_guest.FAIL_MARKER} status=1\n", []), ""
+        )
+
+    def test_a_failed_run_names_its_failed_command(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rootfs = root / "rootfs.erofs"
+            rootfs.touch()
+            payload = root / "hello"
+            payload.write_bytes(b"\x7fELFtest-payload")
+            arguments = [
+                "--emulator",
+                sys.executable,
+                "--rootfs",
+                str(rootfs),
+                "--docker-hello-world-binary",
+                str(payload),
+                "--command",
+                "true",
+                "--command",
+                "systemctl is-enabled --quiet getty@tty0.service",
+            ]
+
+            def guest(verdict: str, saw_fail: bool):
+                def run(command, console_log: Path, *args, **kwargs):
+                    console_log.write_text(f"boot\n{verdict}\n")
+                    return 0, False, saw_fail
+
+                return run
+
+            for index, (verdict, saw_fail, failure) in enumerate(
+                (
+                    (
+                        f"{run_gpu_guest.FAIL_MARKER} status=1 command=2",
+                        True,
+                        ": command 2 of 3 exited with status 1: "
+                        "systemctl is-enabled --quiet getty@tty0.service",
+                    ),
+                    (
+                        f"{run_gpu_guest.FAIL_MARKER} status=1 command=3",
+                        True,
+                        ": command 3 of 3 exited with status 1: the offline Docker hello-world smoke",
+                    ),
+                    ("", False, ": the guest printed no verdict"),
+                )
+            ):
+                with (
+                    self.subTest(verdict=verdict),
+                    mock.patch.object(
+                        run_gpu_guest, "run_guest", side_effect=guest(verdict, saw_fail)
+                    ),
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    run_gpu_guest.main(
+                        [*arguments, "--artifact-root", str(root / f"artifacts-{index}")]
+                    )
+                self.assertEqual(
+                    str(raised.exception), f"guest root-overlay verification did not pass{failure}"
+                )
 
     def test_console_short_writes_are_retried(self) -> None:
         class ShortWriter(io.BytesIO):
@@ -550,9 +685,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
                 "sys.stdout.flush();"
                 "raise SystemExit(9)"
             )
-            with self.assertRaisesRegex(
-                RuntimeError, "emulator exited with status 9"
-            ):
+            with self.assertRaisesRegex(RuntimeError, "emulator exited with status 9"):
                 run_gpu_guest.run_guest(
                     [sys.executable, "-c", fake_emulator],
                     Path(directory) / "console.log",
@@ -597,9 +730,7 @@ class GpuGuestSafetyTests(unittest.TestCase):
         )
         run_gpu_guest.terminate_process(process)  # type: ignore[arg-type]
 
-        self.assertEqual(
-            observed_handlers, [(signal.SIG_IGN, signal.SIG_IGN)]
-        )
+        self.assertEqual(observed_handlers, [(signal.SIG_IGN, signal.SIG_IGN)])
         self.assertEqual(process.signals, [signal.SIGTERM, signal.SIGKILL])
         self.assertEqual(
             (
@@ -619,14 +750,20 @@ class GpuGuestSafetyTests(unittest.TestCase):
             run_ended = threading.Event()
 
             def attach() -> None:
+                client: socket.socket | None = None
                 try:
-                    # The socket appears once run_guest has started its
-                    # relay; wait for that, or for the run to end without it.
-                    deadline = time.monotonic() + WEDGE_BOUND_SECONDS
-                    while not serial_path.exists():
-                        if run_ended.is_set() or time.monotonic() >= deadline:
-                            raise TimeoutError("serial socket was not created")
-                        time.sleep(0.01)
+
+                    def receive(client: socket.socket, output: bytearray) -> None:
+                        try:
+                            chunk = client.recv(4096)
+                        except TimeoutError:
+                            chunk = b""
+                        if not chunk:
+                            raise RuntimeError(
+                                "serial console ended before expected output, "
+                                f"after {bytes(output)!r}"
+                            )
+                        output.extend(chunk)
 
                     def receive_until(
                         client: socket.socket,
@@ -634,39 +771,60 @@ class GpuGuestSafetyTests(unittest.TestCase):
                         marker: bytes,
                     ) -> None:
                         while marker not in output:
-                            chunk = client.recv(4096)
-                            if not chunk:
-                                raise RuntimeError(
-                                    "serial console closed before expected output"
-                                )
-                            output.extend(chunk)
+                            receive(client, output)
+
+                    def next_line(
+                        client: socket.socket,
+                        output: bytearray,
+                        after: bytes,
+                    ) -> bytes:
+                        start = output.index(after) + len(after)
+                        while b"\n" not in output[start:]:
+                            receive(client, output)
+                        return bytes(output[start : output.index(b"\n", start) + 1])
 
                     first = bytearray()
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                        client.settimeout(WEDGE_BOUND_SECONDS)
-                        client.connect(str(serial_path))
-                        receive_until(client, first, b"READY\n")
+                    client = connect_serial(serial_path, run_ended)
+                    receive_until(client, first, b"READY\n")
+                    client.close()
 
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                        client.settimeout(WEDGE_BOUND_SECONDS)
-                        client.connect(str(serial_path))
-                        receive_until(client, received, b"READY\n")
-                        client.sendall(b"status\n")
-                        receive_until(client, received, b"ECHO:status\n")
+                    client = connect_serial(serial_path, run_ended)
+                    receive_until(client, received, b"READY\n")
+                    client.sendall(b"status\n")
+                    echo = next_line(client, received, b"READY\n")
+                    if echo != b"ECHO:status\n":
+                        raise AssertionError(f"serial console echoed {echo!r}")
+                    client.sendall(b"done\n")
+                    while client.recv(4096):
+                        pass
                 except BaseException as error:
+                    # Said at once, before anything that could hang or fail too.
+                    print(f"serial client failed: {error!r}", file=sys.stderr, flush=True)
                     client_errors.append(error)
+                    # Two lines end the fake emulator wherever it waits for
+                    # one, and the run with it.
+                    if client is not None:
+                        with contextlib.suppress(OSError):
+                            client.sendall(b"done\ndone\n")
+                            while client.recv(4096):
+                                pass
+                finally:
+                    if client is not None:
+                        client.close()
 
             # Nothing is typed before the console is the caller's: the first
-            # line the guest reads is the one the serial client sends.
+            # line the guest reads is the one the serial client sends. It ends
+            # on the second, which the client sends once it has the echo, so the
+            # echo passes while the guest runs.
             fake_emulator = (
-                "import sys,time;"
+                "import sys;"
                 f"sys.stdout.write({run_gpu_guest.PASS_MARKER!r}+"
                 "'\\nTTY:'+str(int(sys.stdin.isatty()))+'\\nREADY\\n');"
                 "sys.stdout.flush();"
                 "line=sys.stdin.buffer.readline();"
                 "sys.stdout.buffer.write(b'ECHO:'+line);"
                 "sys.stdout.buffer.flush();"
-                "time.sleep(0.2)"
+                "sys.stdin.buffer.readline()"
             )
             client_thread = threading.Thread(target=attach)
             client_thread.start()
@@ -692,13 +850,121 @@ class GpuGuestSafetyTests(unittest.TestCase):
             self.assertIn(b"ECHO:status\n", received)
             self.assertFalse(serial_path.exists())
 
+    def test_serial_client_gets_the_last_lines_of_a_guest_that_exited(self) -> None:
+        children: list[subprocess.Popen[bytes]] = []
+        managed_child = run_gpu_guest.guest_process.managed_child
+
+        @contextlib.contextmanager
+        def recorded_child(*arguments, **options):
+            with managed_child(*arguments, **options) as process:
+                children.append(process)
+                yield process
+
+        read = os.read
+
+        def short_read(descriptor: int, size: int) -> bytes:
+            # A few bytes a time, so that the guest's last line is still in
+            # the terminal when the relay's loop ends.
+            return read(descriptor, min(size, 4))
+
+        class CopyThatOutlastsTheGuest(io.BytesIO):
+            """The runner's stdout: its copy of a line returns only once the
+            emulator has exited, so the relay's loop ends with that line
+            still to send."""
+
+            def write(self, data: bytes) -> int:
+                written = super().write(data)
+                if b"LAST" in self.getvalue():
+                    children[0].wait(timeout=WEDGE_BOUND_SECONDS)
+                return written
+
+        fake_emulator = "import os,sys;os.write(1,b'READY\\n');"
+        fake_emulator += "sys.stdin.buffer.readline();os.write(1,b'LAST\\nTAIL\\n')"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            serial_path = root / "serial.sock"
+            received = bytearray()
+            run_ended = threading.Event()
+
+            def attach() -> None:
+                with connect_serial(serial_path, run_ended) as client:
+                    typed = False
+                    while chunk := client.recv(4096):
+                        received.extend(chunk)
+                        if not typed and b"READY\n" in received:
+                            client.sendall(b"go\n")
+                            typed = True
+
+            client_thread = threading.Thread(target=attach)
+            client_thread.start()
+            try:
+                with (
+                    mock.patch.object(run_gpu_guest.guest_process, "managed_child", recorded_child),
+                    mock.patch.object(sys, "stdout", mock.Mock(buffer=CopyThatOutlastsTheGuest())),
+                    mock.patch.object(os, "read", short_read),
+                ):
+                    run_gpu_guest.run_guest(
+                        [sys.executable, "-c", fake_emulator],
+                        root / "console.log",
+                        timeout=WEDGE_BOUND_SECONDS,
+                        expect_poweroff=False,
+                        serial_socket=serial_path,
+                    )
+            finally:
+                run_ended.set()
+            client_thread.join(timeout=WEDGE_BOUND_SECONDS)
+            self.assertFalse(client_thread.is_alive())
+            self.assertEqual(bytes(received), b"READY\nLAST\nTAIL\n")
+
+    def test_serial_socket_finishes_its_output_while_the_client_reads(self) -> None:
+        # More than the socket's buffers hold, in numbered words, so that bytes
+        # sent twice or out of order show.
+        output = b"".join(
+            number.to_bytes(4, "little")
+            for number in range(run_gpu_guest.MAX_SERIAL_CLIENT_BACKLOG // 4)
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "serial.sock"
+            with (
+                run_gpu_guest.SerialConsoleSocket(path) as serial,
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client,
+            ):
+                client.settimeout(WEDGE_BOUND_SECONDS)
+                client.connect(str(path))
+                serial.accept(output)
+
+                # A client that reads nothing is left at the bound, without an error.
+                errors: list[BaseException] = []
+                # What a thread raises is only printed, unless the test takes it.
+                with mock.patch.object(
+                    threading, "excepthook", lambda raised: errors.append(raised.exc_value)
+                ):
+                    left = threading.Thread(target=serial.finish_output, args=(0.05,), daemon=True)
+                    left.start()
+                    left.join(timeout=WEDGE_BOUND_SECONDS)
+                self.assertFalse(left.is_alive())
+                self.assertEqual(errors, [])
+                self.assertTrue(serial.output)
+
+                received = bytearray()
+
+                def drain() -> None:
+                    while len(received) < len(output) and (chunk := client.recv(65536)):
+                        received.extend(chunk)
+
+                reader = threading.Thread(target=drain)
+                reader.start()
+                serial.finish_output(WEDGE_BOUND_SECONDS)
+                self.assertEqual(len(serial.output), 0)
+                reader.join(timeout=WEDGE_BOUND_SECONDS)
+                self.assertEqual(len(received), len(output))
+                self.assertTrue(received == output, "the client got other bytes than were queued")
+
     def test_serial_socket_refuses_to_replace_an_existing_path(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "serial.sock"
             path.write_text("keep", encoding="utf-8")
-            with self.assertRaisesRegex(
-                run_gpu_guest.SafetyError, "already exists"
-            ):
+            with self.assertRaisesRegex(run_gpu_guest.SafetyError, "already exists"):
                 run_gpu_guest.SerialConsoleSocket(path)
             self.assertEqual(path.read_text(encoding="utf-8"), "keep")
 

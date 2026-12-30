@@ -19,12 +19,51 @@ final class StubDriver: RuntimeDriver {
 
     init(plan: StartPlan?) { self.plan = plan }
 
-    func create(_ guest: Guest, progress: @escaping @Sendable (Double) -> Void) async throws -> Guest { guest }
+    /// What Set Up would be refused over, as the folder's listing says.
+    var existingStorage: SetUpRefusal?
+    func setUpRefusal() -> SetUpRefusal? { existingStorage }
+    /// What Set Up fails with, as over files that are already there.
+    var createError: (any Error)?
+    func create(_ guest: Guest, progress: @escaping @Sendable (Double) -> Void) async throws -> Guest {
+        if let createError { throw createError }
+        return guest
+    }
+    private(set) var repaired: [Guest] = []
+    var repairError: (any Error)?
+    func repairSettings(_ guest: Guest) async throws -> Guest {
+        if let repairError { throw repairError }
+        repaired.append(guest)
+        return guest
+    }
     private(set) var erased = 0
     var eraseFails = false
+    /// The consent step of an erase: how many times it ran, and whether it cannot (the settings cannot be read or
+    /// written).
+    private(set) var consentWithdrawals = 0
+    var withdrawalFails = false
+    func withdrawFaceIDConsent() async throws {
+        if withdrawalFails { throw InstanceError.refused("The settings cannot be read.") }
+        consentWithdrawals += 1
+    }
+    /// What the settings on disk say, as the read-back of a start finds them; nil where there are none.
+    var settingsOnDisk: Guest?
+    var readBackFails = false
+    private(set) var readBacks = 0
+    func readGuestBack() throws -> Guest? {
+        readBacks += 1
+        if readBackFails { throw InstanceError.refused("The settings cannot be read.") }
+        return settingsOnDisk
+    }
+    /// The erase, once the files are gone, goes on only when this is false:
+    /// the time a real erase takes to delete the rest, in which a save would
+    /// write the guest back. Held at most ten seconds.
+    var eraseHeld = false
     func erase(progress: @escaping @Sendable (Double) -> Void) async throws {
         if eraseFails { throw InstanceError.refused("Nothing could be deleted.") }
         erased += 1
+        savedGuest = nil
+        let deadline = ContinuousClock.now + .seconds(10)
+        while eraseHeld, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
     }
     /// Makes the next saves fail, as a full disk does.
     var saveError: (any Error)?
@@ -41,7 +80,12 @@ final class StubDriver: RuntimeDriver {
     func measuredUsedBytes() -> UInt64 { diskUsedBytes }
     /// The values that tell this installation apart, as a run's driver knows them.
     var identifiers = GuestIdentifiers.none
-    func guestIdentifiers() -> GuestIdentifiers { identifiers }
+    /// How many times the model read them.
+    private(set) var identifierReads = 0
+    func guestIdentifiers() -> GuestIdentifiers {
+        identifierReads += 1
+        return identifiers
+    }
     /// How many times the model asked to stop the start under way.
     private(set) var guestStops = 0
     func stopGuest() { guestStops += 1 }
@@ -82,6 +126,10 @@ final class StubDriver: RuntimeDriver {
     var rootRelease: RootRelease?
     var rootApkURL: URL?
     var guestShell: (any GuestShell)?
+    /// The runtime's port forwarding, as a test with it plays it (`PortForwardingModelTests`).
+    var portForwarding: (any PortForwardingSource)?
+    /// The runtime's device search, as a test with it plays it (`LocalDiscoveryModelTests`).
+    var localDiscovery: (any LocalDiscoverySource)?
     /// The runtime's record of the run that was begun, as the test plays it.
     var sessionRecord: SessionRecord?
     /// The runtime's own record files, for a test that plays a relaunch
@@ -106,6 +154,13 @@ final class StubDriver: RuntimeDriver {
     /// What Settings' "When hot" told the driver, in order.
     private(set) var heatLimits: [Bool] = []
     func setHeatLimit(_ on: Bool) { heatLimits.append(on) }
+    var androidMediaPlays = false
+    private(set) var outputMixes: [AudioOutputMix] = []
+    var onOutputMix: ((AudioOutputMix) -> Void)?
+    func setAudioOutputMix(_ mix: AudioOutputMix) {
+        outputMixes.append(mix)
+        onOutputMix?(mix)
+    }
     /// How often the choice in force changed while a guest could be running.
     private(set) var backgroundModeChanges = 0
     func backgroundModeChanged() { backgroundModeChanges += 1 }
@@ -221,9 +276,6 @@ final class StubDriver: RuntimeDriver {
     func createBugReport(update: @escaping @Sendable (BusyUpdate) -> Void) async throws -> URL {
         try await bugReport(update)
     }
-    /// The words about Bluetooth the driver gives the bug report; none for a driver with no session.
-    var bluetoothReport: BugReportArchive.Entry?
-    func bluetoothReportEntry() -> BugReportArchive.Entry? { bluetoothReport }
     var install: (@Sendable (@Sendable (BusyUpdate) -> Void) async throws -> Void) = { _ in }
     private(set) var installed = 0
     /// Whether each attempt carried the flag, in order.
@@ -276,13 +328,31 @@ final class StubDriver: RuntimeDriver {
     /// The change writes the list and then fails, leaving `accessibility_enabled`
     /// as it was: a write that stopped half way.
     var screenReaderChangeFailsAfterListWrite = false
+    /// Services that bind without asking to explore by touch (an accessibility
+    /// menu, say): turned on, they leave `touch_exploration_enabled` off.
+    var screenReaderServicesWithoutTouchExploration: Set<String> = []
+    /// The change's own report still shows a service asking to explore by touch
+    /// when the service that kept it on (TalkBack) is gone: the guest unbinds a
+    /// moment later, and a read after it says so.
+    var screenReaderReportLagsTouchExploration = false
+    /// The number (from 1) of the change that fails before it writes: a second
+    /// change of one request that cannot be made.
+    var screenReaderChangeThrowsAt: Int?
     /// What opening Android's settings does besides counting: wait, then fail.
     var accessibilitySettingsDelay = Duration.zero
     var accessibilitySettingsError: Error?
     struct ScreenReaderCall: Equatable {
         var on: Bool
-        var service: String
+        var services: [String]
+        init(on: Bool, services: [String]) {
+            self.on = on
+            self.services = services
+        }
+        init(on: Bool, service: String) { self.init(on: on, services: [service]) }
     }
+    /// Packages the guest does not have: a change that turns on one of their
+    /// services is refused and writes nothing, as the command does.
+    var screenReaderUninstalled: Set<String> = []
     private(set) var screenReaderReads = 0
     private(set) var screenReaderChanges: [ScreenReaderCall] = []
     private(set) var accessibilitySettingsOpened = 0
@@ -320,9 +390,16 @@ final class StubDriver: RuntimeDriver {
             return false
         }
     }
-    func changeScreenReader(_ on: Bool, service: String) async throws -> ScreenReaderState {
-        screenReaderChanges.append(ScreenReaderCall(on: on, service: service))
+    func changeScreenReader(_ on: Bool, services: [String]) async throws -> ScreenReaderState {
+        screenReaderChanges.append(ScreenReaderCall(on: on, services: services))
         guard await reachAndroid(after: screenReaderChangeDelay) else { throw CancellationError() }
+        if screenReaderChangeThrowsAt == screenReaderChanges.count {
+            screenReaderErrorsThrown += 1
+            throw AdbFailure(.io(EIO), activity: .screenReader)
+        }
+        if on, services.contains(where: { screenReaderUninstalled.contains(String($0.prefix { $0 != "/" })) }) {
+            throw ScreenReaderRefusal.notInstalled
+        }
         if let screenReaderError, !screenReaderChangeFailsAfterListWrite {
             screenReaderErrorsThrown += 1
             throw screenReaderError
@@ -336,19 +413,31 @@ final class StubDriver: RuntimeDriver {
         // was given, which is the guest's only if the guest still has that
         // variant.
         guard let current = screenReaderState else { throw AdbFailure(.io(EIO), activity: .screenReader) }
-        var enabled = current.enabledServices.filter { !ScreenReader.services.contains($0) }
-        if on { enabled.append(service) }
+        // The command takes TalkBack's components and the service out, and puts
+        // the service back where it turns on.
+        var enabled = current.enabledServices.filter { !ScreenReader.services.contains($0) && !services.contains($0) }
+        if on { enabled += services }
         if screenReaderChangeFailsAfterListWrite {
             screenReaderState = ScreenReaderState(
                 installedService: current.installedService, enabledServices: enabled,
-                accessibilitySetting: current.accessibilitySetting ?? !current.enabledServices.isEmpty)
+                accessibilitySetting: current.accessibilitySetting ?? !current.enabledServices.isEmpty,
+                touchExploration: current.touchExploration, bootCompleted: current.bootCompleted,
+                setupComplete: current.setupComplete)
             screenReaderErrorsThrown += 1
             throw screenReaderError ?? AdbFailure(.io(EIO), activity: .screenReader)
         }
+        // A service that asked to explore by touch binds with it; one that did
+        // not leaves it off.
+        let exploring = enabled.contains { !screenReaderServicesWithoutTouchExploration.contains($0) }
         let after = ScreenReaderState(
-            installedService: current.installedService, enabledServices: enabled, accessibilitySetting: !enabled.isEmpty)
+            installedService: current.installedService, enabledServices: enabled, accessibilitySetting: !enabled.isEmpty,
+            touchExploration: exploring, bootCompleted: current.bootCompleted, setupComplete: current.setupComplete)
         screenReaderState = after
-        return after
+        guard screenReaderReportLagsTouchExploration else { return after }
+        return ScreenReaderState(
+            installedService: after.installedService, enabledServices: after.enabledServices,
+            accessibilitySetting: after.accessibilitySetting, touchExploration: !enabled.isEmpty,
+            bootCompleted: after.bootCompleted, setupComplete: after.setupComplete)
     }
     func openAccessibilitySettings() async throws {
         accessibilitySettingsCalls += 1
@@ -409,6 +498,12 @@ final class StubDriver: RuntimeDriver {
         while holdsStorageReads, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) }
         return storage
     }
+    var declaredSmsSenderRules: GuestSms.SenderRules? = .legacy
+    var smsRulesAnswer: (@MainActor () async -> GuestSms.SenderRules?)?
+    func smsSenderRules() async -> GuestSms.SenderRules? {
+        if let smsRulesAnswer { return await smsRulesAnswer() }
+        return declaredSmsSenderRules
+    }
     /// Each text message request the model handed over, in order.
     private(set) var smsSent: [GuestSmsRequest] = []
     /// How the stub answers a text message: a test sets it to hold the answer
@@ -423,8 +518,12 @@ final class StubDriver: RuntimeDriver {
     var noticeFiles = RecordingNoticeFiles()
     lazy var textMessageNotice = TextMessageNotice(
         directory: URL(fileURLWithPath: "/instance"), files: noticeFiles)
-    func startAdbOverNetwork() throws {
+    var lastAdbAuthenticatedWithHostKey = false
+    var lastAdbLoopbackOnly = false
+    func startAdbOverNetwork(authenticateWithHostKey: Bool, loopbackOnly: Bool) throws {
         if let startError { throw startError }
+        lastAdbAuthenticatedWithHostKey = authenticateWithHostKey
+        lastAdbLoopbackOnly = loopbackOnly
         listening = true
         starts += 1
     }
@@ -433,6 +532,37 @@ final class StubDriver: RuntimeDriver {
         stops += 1
         closedComputers += connectedComputers
         connectedComputers = 0
+    }
+    /// Recovery operations as the stub plays them.
+    var rebootError: Error?
+    var rebootOutcome: RecoveryControlOutcome = .acknowledged
+    var onReboot: (@MainActor (RecoveryRebootTarget) async throws -> RecoveryControlOutcome)?
+    private(set) var recoveryReboots: [RecoveryRebootTarget] = []
+    var powerOffError: Error?
+    var powerOffOutcome: RecoveryControlOutcome = .acknowledged
+    var onPowerOff: (@MainActor () async throws -> RecoveryControlOutcome)?
+    private(set) var recoveryPowerOffs = 0
+    var recoveryLogs = RecoveryGuestLogs(
+        commandLine: "console=ttyAMA0 androidboot.slot_suffix=_a",
+        lastInstall: "/cache/recovery/last_install",
+        recoveryLog: "[   1.00] recovery starting")
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws -> RecoveryControlOutcome {
+        recoveryReboots.append(target)
+        if let onReboot { return try await onReboot(target) }
+        if let rebootError { throw rebootError }
+        return rebootOutcome
+    }
+    func powerOffFromRecovery() async throws -> RecoveryControlOutcome {
+        recoveryPowerOffs += 1
+        if let onPowerOff { return try await onPowerOff() }
+        if let powerOffError { throw powerOffError }
+        return powerOffOutcome
+    }
+    /// Holds the collection of Recovery's logs, as one that outlasts a restart.
+    var onRecoveryGuestLogs: (@MainActor () async -> Void)?
+    func recoveryGuestLogs() async -> RecoveryGuestLogs {
+        await onRecoveryGuestLogs?()
+        return recoveryLogs
     }
     func localNetworkAddress() -> String? { address }
     /// Runs after the model has read whether the listener is open: the last
@@ -453,7 +583,9 @@ final class StubDriver: RuntimeDriver {
     func reopenAdbOverNetwork() throws -> Bool {
         guard guestAwake else { return false }
         return try run.whileLive {
-            try startAdbOverNetwork()
+            try startAdbOverNetwork(
+                authenticateWithHostKey: lastAdbAuthenticatedWithHostKey,
+                loopbackOnly: lastAdbLoopbackOnly)
             return true
         } ?? false
     }

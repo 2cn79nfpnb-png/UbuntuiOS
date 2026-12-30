@@ -4,12 +4,14 @@
 
 #include "shaders/line_multiview_spirv.hpp"
 #include "shaders/geometry_side_effects_spirv.hpp"
+#include "shaders/statistics_varyings_spirv.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -224,7 +226,9 @@ int main(int argc, char **argv)
             std::fflush(stdout);
         }
         for (bool indexed : {false, true}) {
-            for (unsigned limit = 0; limit < 4; ++limit) {
+            // Limits 4 and 5 read a count of one or none under a maximum of 1024,
+            // which the one command of the buffer does not hold.
+            for (unsigned limit = 0; limit < 6; ++limit) {
                 DrawConfig config;
                 config.vertex_shader = line_multiview_vert_spirv;
                 config.fragment_shader = line_multiview_frag_spirv;
@@ -235,8 +239,9 @@ int main(int argc, char **argv)
                 config.view_mask = 0xa;
                 config.layers = 4;
                 config.indirect = true;
-                config.indirect_count = limit == 0 ? 0 : limit == 1 ? 1 : UINT32_MAX;
-                config.max_indirect_count = limit == 3 ? 0 : 1;
+                config.indirect_count =
+                    limit == 0 || limit == 5 ? 0 : limit == 1 || limit == 4 ? 1 : UINT32_MAX;
+                config.max_indirect_count = limit == 3 ? 0 : limit >= 4 ? 1024 : 1;
                 config.line_mode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR_KHR;
                 config.provoking_vertex = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
                 if (indexed) {
@@ -336,6 +341,45 @@ int main(int argc, char **argv)
                 verify(config, cold, name);
                 DrawContext fresh;
                 verify(config, fresh.draw(config, cold.pipeline_cache), name + ",cached");
+                ++cases;
+                std::printf("pipeline statistics %s passed\n", name.c_str());
+                std::fflush(stdout);
+            }
+        }
+        // The invocation counter takes one of the 124 components a fragment
+        // function carries, so a shader whose 123 user components leave it that
+        // one keeps the counter. A built-in input is not a component of that
+        // budget: reading the viewport index beside the 123 still counts.
+        {
+            struct Variant {
+                const char *name;
+                std::span<const uint32_t> fragment;
+            };
+            const std::array<Variant, 2> variants{{
+                {"plain", statistics_varyings_plain_frag_spirv},
+                {"viewport index", statistics_varyings_viewport_frag_spirv},
+            }};
+            for (const Variant &variant : variants) {
+                const std::string name = std::string("123 user components,") + variant.name;
+                if (!selected(name))
+                    continue;
+                DrawConfig config;
+                config.vertex_shader = statistics_varyings_vert_spirv;
+                config.fragment_shader = variant.fragment;
+                config.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                config.pipeline_statistics = 0x7ff;
+                const auto result = context.draw(config);
+                require(result.statistics.size() == 12 && result.statistics[11] == 1,
+                        name + ": query unavailable");
+                require(result.statistics[2] == 3,
+                        name + ": vertex shader invocations " +
+                            std::to_string(result.statistics[2]) + ", expected 3");
+                // The one triangle covers the whole target.
+                const uint64_t covered = uint64_t(config.width) * config.height;
+                require(result.statistics[7] == covered,
+                        name + ": fragment shader invocations " +
+                            std::to_string(result.statistics[7]) + ", expected " +
+                            std::to_string(covered));
                 ++cases;
                 std::printf("pipeline statistics %s passed\n", name.c_str());
                 std::fflush(stdout);

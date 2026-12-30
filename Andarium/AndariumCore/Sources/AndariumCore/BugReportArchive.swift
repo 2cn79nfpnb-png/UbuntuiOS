@@ -165,16 +165,18 @@ public enum BugReportArchive {
     }
 }
 
-/// What Andarium adds to a bug report: the session records, the stalls and the
-/// network counts they hold in words and the system's exit and diagnostic
-/// reports MetricKit delivered, from `diagnostics`, with the application's
-/// container paths taken out; and what the guest's own counters say, when the
-/// caller read them.
+/// What Andarium adds to a bug report: the session records, the stalls, the
+/// graphics waits and the network counts they hold in words and the system's exit and diagnostic
+/// reports MetricKit delivered, with the application's container paths taken
+/// out; and what the guest's own counters say, when the caller read them. The
+/// session records are `diagnostics`' and so belong to one virtual machine;
+/// MetricKit's reports are the install's, kept in `metricKit` (by default
+/// `diagnostics`, where an install with one virtual machine keeps both).
 ///
 /// Every part is bounded: a session record to `SessionRecord.maximumBytes`, a
 /// report of the stalls to a few dozen events per session, a MetricKit report
 /// to `maximumMetricKitBytes` and the reports to `MetricKitReports`' limit, a
-/// file of the guest's to `GuestProcFiles.maximumBytes`.
+/// record of the main thread to `maximumMainThreadBytes`, a file of the guest's to `GuestProcFiles.maximumBytes`.
 public enum BugReportAttachments {
     public static let sessionRecord = "session.txt"
     public static let previousSessionRecord = "previous-session.txt"
@@ -185,19 +187,26 @@ public enum BugReportAttachments {
     /// (`StartRecord`), kept beside their records.
     public static let startRecord = "start.txt"
     public static let previousStartRecord = "previous-start.txt"
+    /// The application's record of a main thread that stopped answering, and
+    /// the last one of an earlier process that holds a freeze.
+    public static let mainThreadRecord = "main-thread.txt"
+    public static let previousMainThreadRecord = "previous-main-thread.txt"
     public static let metricKitDirectory = "metrickit"
     public static let stallReport = "andarium/stalls.txt"
     public static let networkReport = "andarium/network.txt"
     public static let cameraReport = "andarium/camera.txt"
+    public static let graphicsReport = "andarium/graphics.txt"
     /// The most of one MetricKit report that is kept, copied or read.
     public static let maximumMetricKitBytes = 1 << 20
+    /// The most of one record of the main thread that is copied.
+    public static let maximumMainThreadBytes = 256 * 1024
 
     /// `includingEarlierRun` is the caller's word that `earlier-run.txt` is
     /// this process's own: a launch drops or files an older process's
     /// (`PreviousSession.settleEarlierRun`), and one it could not is not carried.
     public static func entries(
         from diagnostics: URL, containers: [String], guest: [BugReportArchive.Entry] = [],
-        includingEarlierRun: Bool = false
+        includingEarlierRun: Bool = false, metricKit: URL? = nil
     ) -> [BugReportArchive.Entry] {
         var entries: [BugReportArchive.Entry] = []
         let files: [(String, String)] = [
@@ -231,11 +240,19 @@ public enum BugReportAttachments {
         ] {
             if let record = StartRecord.read(at: diagnostics.appendingPathComponent(file)) {
                 let matched = session.map(record.belongs(to:)) ?? false
-                entries.append(.init(name: name + (matched ? ".txt" : "-unmatched.txt"), data: Data(record.text.utf8)))
+                // An uncaught exception's reason may quote a path of the
+                // container, as the session record's lines may.
+                entries.append(
+                    .init(
+                        name: name + (matched ? ".txt" : "-unmatched.txt"),
+                        data: Data(DiagnosticRedaction.redact(record.text, containers: containers).utf8)))
             }
         }
         if let report = stalls(previous: previous, current: latest) {
             entries.append(.init(name: stallReport, data: Data(DiagnosticRedaction.redact(report, containers: containers).utf8)))
+        }
+        if let report = graphicsWaits(previous: previous, current: latest) {
+            entries.append(.init(name: graphicsReport, data: Data(DiagnosticRedaction.redact(report, containers: containers).utf8)))
         }
         if let report = network(previous: previous, current: latest) {
             entries.append(.init(name: networkReport, data: Data(DiagnosticRedaction.redact(report, containers: containers).utf8)))
@@ -243,8 +260,20 @@ public enum BugReportAttachments {
         if let report = cameraStills(previous: previous, current: latest) {
             entries.append(.init(name: cameraReport, data: Data(DiagnosticRedaction.redact(report, containers: containers).utf8)))
         }
+        for (file, name) in [
+            (previousMainThreadRecord, "andarium/main-thread-previous.txt"),
+            (mainThreadRecord, "andarium/main-thread.txt"),
+        ] {
+            guard let text = BoundedFile.text(diagnostics.appendingPathComponent(file), limit: maximumMainThreadBytes)
+            else { continue }
+            entries.append(
+                .init(
+                    name: name,
+                    data: BoundedFile.capped(
+                        DiagnosticRedaction.redact(text, containers: containers), to: maximumMainThreadBytes)))
+        }
         entries.append(contentsOf: guest)
-        let metrics = diagnostics.appendingPathComponent(metricKitDirectory)
+        let metrics = (metricKit ?? diagnostics).appendingPathComponent(metricKitDirectory)
         let reports = (try? FileManager.default.contentsOfDirectory(atPath: metrics.path)) ?? []
         for report in reports.sorted() where report.hasSuffix(".json") {
             // A longer report is cut, and so no longer JSON: the head is what
@@ -270,7 +299,7 @@ public enum BugReportAttachments {
         guard let data = BoundedFile.read(url, limit: SessionRecord.maximumBytes) else { return (nil, nil) }
         guard data.count <= SessionRecord.maximumBytes else {
             let note = "\(name) was not copied: \(url.lastPathComponent) is longer than \(SessionRecord.maximumBytes) "
-                + "bytes, and the runtime writes a record of at most 19200.\n"
+                + "bytes, and the runtime writes a record of at most 35584.\n"
             return (.init(name: name, data: Data(note.utf8)), nil)
         }
         let text = String(decoding: data, as: UTF8.self)
@@ -299,6 +328,43 @@ public enum BugReportAttachments {
                 lines.append(stalls.report().trimmingCharacters(in: .newlines))
             } else {
                 lines.append(record == nil ? "There is no record." : "The record has no stall slot.")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Where the host's graphics side kept the guest waiting in the two
+    /// sessions the records describe, in the runtime's words; nil when neither
+    /// record has a graphics slot (a runtime before layout 9). A session with
+    /// no wait says so: that is an answer too.
+    public static func graphicsWaits(previous: SessionRecord?, current: SessionRecord?) -> String? {
+        guard previous?.graphics != nil || current?.graphics != nil else { return nil }
+        var lines = [
+            "Where the host's graphics side kept the guest waiting, as the runtime's graphics wait watch recorded it.",
+            "",
+            "The guest's apps draw through one graphics service on the host, which takes their requests from the",
+            "control queue one at a time. A stall is 3 s with a request the service has not finished, or with a",
+            "completion (a fence) it has not delivered. It is written down at 3 s, at 15 s and when it ends: what",
+            "the service's thread was doing and for how long, the queue, the fences and the host's state. A slow",
+            "call is one service call of 1 s or longer. The counts say how many there were; the first stall, the",
+            "newest later ones and the newest slow calls are written out. A stack names a thread's functions,",
+            "innermost first, as they were at one moment of the call: a shader or pipeline compile can show there",
+            "as calls into Apple's Metal compiler, and can also be missed. Where the service thread waits on a",
+            "queue of the graphics driver's, the stacks of the driver's threads then at a job follow its own.",
+            "A Vulkan app's commands do not pass through that service: the renderer runs each context's on a",
+            "thread of its own, a ring thread. One that has used no CPU time for 1 s while it waits inside a",
+            "command, as for a pipeline compile, is written down with its stack. Not written down: a command",
+            "that keeps running, one that works between waits under 1 s, and many short ones, however long.",
+            "Numbers, fixed words and library and function names only: nothing names a file, an app or a person.",
+            "andarium/session-previous.txt, andarium/session-earlier-run.txt and andarium/session-current.txt hold the raw records.",
+        ]
+        for (title, record) in [("The previous session", previous), ("The current session", current)] {
+            lines.append("")
+            lines.append("== \(title)\(record.map { " (process \($0.processID))" } ?? "") ==")
+            if let graphics = record?.graphics {
+                lines.append(graphics.text.trimmingCharacters(in: .newlines))
+            } else {
+                lines.append(record == nil ? "There is no record." : "The record has no graphics slot.")
             }
         }
         return lines.joined(separator: "\n") + "\n"
@@ -381,10 +447,11 @@ public enum BugReportAttachments {
     @discardableResult
     public static func attach(
         to file: URL, from diagnostics: URL, containers: [String], guest: [BugReportArchive.Entry] = [],
-        includingEarlierRun: Bool = false
+        includingEarlierRun: Bool = false, metricKit: URL? = nil
     ) -> Bool {
         let entries = entries(
-            from: diagnostics, containers: containers, guest: guest, includingEarlierRun: includingEarlierRun)
+            from: diagnostics, containers: containers, guest: guest, includingEarlierRun: includingEarlierRun,
+            metricKit: metricKit)
         do {
             try BugReportArchive.append(entries, to: file)
             return true
@@ -396,7 +463,7 @@ public enum BugReportAttachments {
 }
 
 /// The system's exit and diagnostic reports that MetricKit delivers, kept
-/// beside the session records, newest `limit` of them.
+/// in the install's folder, newest `limit` of them.
 public enum MetricKitReports {
     public static func keep(_ json: Data, named name: String, in diagnostics: URL, limit: Int = 30) {
         let directory = diagnostics.appendingPathComponent(BugReportAttachments.metricKitDirectory)

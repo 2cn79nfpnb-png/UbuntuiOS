@@ -4,7 +4,8 @@
 
 The XML describes every AArch32 instruction of an Armv8-A processor. The
 virtual CPU runs a smaller profile (docs/a32-instruction-coverage.md): EL0
-only, no SWP or SETEND, no coprocessor access but a few CP15 registers, and
+only, no SWP or SETEND BE, no coprocessor access but a few CP15 registers and
+CP14 JIDR, and
 the Armv8 extensions only where the host has the A64 feature the engines
 lower them onto. This module is the one place where those choices are made,
 so a reader sees the whole profile at once and the generator can assert that
@@ -78,19 +79,42 @@ NOP_AT_EL0 = {"CPS"}
 # and arm64 Linux's compat kuser helpers run STLEX and STLEXD, so they are
 # level base.
 ARMV8_PAGES = {
-    "VSEL", "VMAXNM", "VMINNM",
-    "VRINTA_asimd", "VRINTM_asimd", "VRINTN_asimd", "VRINTP_asimd",
-    "VRINTX_asimd", "VRINTZ_asimd",
-    "VRINTA_vfp", "VRINTM_vfp", "VRINTN_vfp", "VRINTP_vfp",
-    "VRINTR_vfp", "VRINTX_vfp", "VRINTZ_vfp",
-    "VCVTA_asimd", "VCVTM_asimd", "VCVTN_asimd", "VCVTP_asimd",
-    "VCVTA_vfp", "VCVTM_vfp", "VCVTN_vfp", "VCVTP_vfp",
+    "VSEL",
+    "VMAXNM",
+    "VMINNM",
+    "VRINTA_asimd",
+    "VRINTM_asimd",
+    "VRINTN_asimd",
+    "VRINTP_asimd",
+    "VRINTX_asimd",
+    "VRINTZ_asimd",
+    "VRINTA_vfp",
+    "VRINTM_vfp",
+    "VRINTN_vfp",
+    "VRINTP_vfp",
+    "VRINTR_vfp",
+    "VRINTX_vfp",
+    "VRINTZ_vfp",
+    "VCVTA_asimd",
+    "VCVTM_asimd",
+    "VCVTN_asimd",
+    "VCVTP_asimd",
+    "VCVTA_vfp",
+    "VCVTM_vfp",
+    "VCVTN_vfp",
+    "VCVTP_vfp",
 }
 # Individual encodings that are Armv8 additions on pages that also hold
 # older encodings: the double-precision half-precision conversions.
 ARMV8_ENCODINGS = {
-    "VCVTB_A1_DH", "VCVTB_A1_HD", "VCVTB_T1_DH", "VCVTB_T1_HD",
-    "VCVTT_A1_DH", "VCVTT_A1_HD", "VCVTT_T1_DH", "VCVTT_T1_HD",
+    "VCVTB_A1_DH",
+    "VCVTB_A1_HD",
+    "VCVTB_T1_DH",
+    "VCVTB_T1_HD",
+    "VCVTT_A1_DH",
+    "VCVTT_A1_HD",
+    "VCVTT_T1_DH",
+    "VCVTT_T1_HD",
 }
 
 # XML features the profile can have, and the Feature name decode.hpp uses. A
@@ -120,6 +144,18 @@ ABSENT_FEATURES = {"FEAT_RAS", "FEAT_TRF", "FEAT_CLRBHB", "FEAT_PAN"}
 
 # Feature order of decode.hpp's Feature enum.
 FEATURE_ORDER = (
-    "fp16", "aes", "pmull", "sha1", "sha2", "crc32", "dotprod", "fhm",
-    "bf16", "i8mm", "sb", "rdm", "fcma", "jscvt",
+    "fp16",
+    "aes",
+    "pmull",
+    "sha1",
+    "sha2",
+    "crc32",
+    "dotprod",
+    "fhm",
+    "bf16",
+    "i8mm",
+    "sb",
+    "rdm",
+    "fcma",
+    "jscvt",
 )
