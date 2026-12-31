@@ -5,6 +5,7 @@ import Foundation
 import GuestHostCore
 import MetalKit
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @StateObject private var serialConsole = SerialConsoleController()
