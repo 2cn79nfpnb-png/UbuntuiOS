@@ -8,8 +8,8 @@
 
 **把完整的 Ubuntu 26.04.1 LTS GNOME 桌面装进口袋：GNOME 50 / Wayland、中英双语界面与 IBus 拼音、Virtio-GPU 3D 加速和 StikDebug JIT，无需越狱，一个 IPA 开箱即用。**
 
-[![Download latest IPA](https://img.shields.io/badge/Download%20build%204%20IPA-1.02%20GiB-2ea043?style=for-the-badge&logo=github&logoColor=white)](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.2-build4-gnome-fix)
-[![Latest Release](https://img.shields.io/badge/Release-v1.0.2--build4--gnome--fix-0969da?logo=github)](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.2-build4-gnome-fix)
+[![Download latest IPA](https://img.shields.io/badge/Download%20build%205%20IPA-1.32%20GiB-2ea043?style=for-the-badge&logo=github&logoColor=white)](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.3-build5-firefox)
+[![Latest Release](https://img.shields.io/badge/Release-v1.0.3--build5--firefox-0969da?logo=github)](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.3-build5-firefox)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg)](LICENSES/)
 [![Platform](https://img.shields.io/badge/Platform-iOS%2026%2B%20%7C%20arm64-000000?logo=apple&logoColor=white)](#)
 [![Guest OS](https://img.shields.io/badge/Guest-Ubuntu%2026.04.1%20LTS-E95420?logo=ubuntu&logoColor=white)](#)
@@ -38,6 +38,7 @@ UbuntuiOS is built on the [Kernarium](https://github.com/imxieyi/Kernarium) runt
 - **iPhone-friendly display**: GDM and the user session are locked to **1× GNOME scaling** with no animations; the app's **Retina mode** (default on) renders a 2×, **804×1556** logical desktop and lets the display scale it to fill the panel — crisp and much lighter on the virtual GPU.
 - **Real 3D acceleration**: Mesa 26.2 Virtio-GPU userspace drivers — virgl for OpenGL 4.6 / GLES 3.2, and Vulkan 1.4 Venus via Zink + KosmicKrisp to Metal.
 - **StikDebug JIT**: optionally prepare executable memory through StikDebug so the guest runs on the JIT engine instead of the slow gadget interpreter.
+- **Built-in apps**: Firefox (Mozilla official Linux arm64 zh-CN build), LibreOffice Writer / Calc / Impress, VLC and the GNOME app suite are preinstalled in the image. The first time the app opens, a welcome alert introduces the project as an open-source repository built by AUGUS and its AI partner, with a link to the repository.
 - **Self-contained image**: desktop, fonts, input method, networking, 3D drivers and test tools are all inside the bundled ext4 image; no downloads are needed on first boot.
 
 ### At a glance
@@ -53,18 +54,18 @@ UbuntuiOS is built on the [Kernarium](https://github.com/imxieyi/Kernarium) runt
 | GPU | Virtio-GPU: virgl (OpenGL 4.6 / GLES 3.2) + Venus Vulkan 1.4 → Zink / KosmicKrisp → Metal |
 | CPU | arm64 interpreter by default; JIT via StikDebug (`universal.js`) |
 | Image | ext4 rootfs 3.3 GB; writable overlay is recreated on every boot |
-| Latest release | **v1.0.2-build4-gnome-fix** — complete IPA, 1.02 GiB (1,097,968,066 bytes) |
+| Latest release | **v1.0.3-build5-firefox** — complete IPA, 1.32 GiB (1,415,235,081 bytes) |
 
 ### Download & install
 
-> **Download the complete build 4 IPA:**
-> [`UbuntuiOS-1.0.2-build4-gnome-fix.ipa`](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/download/v1.0.2-build4-gnome-fix/UbuntuiOS-1.0.2-build4-gnome-fix.ipa) · [Releases page](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.2-build4-gnome-fix)
+> **Download the complete build 5 IPA (Firefox + LibreOffice + VLC):**
+> [`UbuntuiOS-1.0.3-build5-firefox.ipa`](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/download/v1.0.3-build5-firefox/UbuntuiOS-1.0.3-build5-firefox.ipa) · [Releases page](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.3-build5-firefox)
 
-1. Download the file above (about **1.02 GiB / 1.1 GB**).
+1. Download the file above (about **1.32 GiB / 1.4 GB**).
 2. Verify (optional but recommended):
    ```bash
-   shasum -a 256 UbuntuiOS-1.0.2-build4-gnome-fix.ipa
-   # b6f420d5051881e09d511ee21f8fc782b9dee17ebb0e5e63bc4e6441695e0fdf
+   shasum -a 256 UbuntuiOS-1.0.3-build5-firefox.ipa
+   # 89183891f04ce9aab9fe1600786fd06c5aa312c2792651c0b4f97b3c5ae6fbd5
    ```
 3. Open [SideStore](https://sidestore.io) or [AltStore](https://altstore.io) → **My Apps → +** → choose the IPA. A free Apple ID works; free signatures expire after 7 days.
 4. Free at least **16 GB** of storage on the device. On first launch the app copies the bundled rootfs (~3.3 GB) into its Documents folder and creates an 8 GiB writable overlay.
@@ -144,11 +145,12 @@ The repaired GDM greeter was verified with a headless `gnome-shell --mode=gdm` r
 - **iOS 26+**: the app deployment target is iOS / iPadOS 26.0 on arm64.
 - **Refresh rate**: the Linux guest runs at 60 Hz.
 - **Retina mode**: default on (2×, 804×1556). Turn it off in Settings if you prefer the native-point mode or hit rendering problems.
+- **KVM inside the Linux guest is not supported**: UbuntuiOS runs Ubuntu through User-Mode Linux on iOS (user space, no EL2 / `/dev/kvm`). Docker containers can run, but nested KVM acceleration cannot; QEMU inside the guest would have to use TCG software emulation and is slow.
 - Upstream kernel / runtime capabilities (Docker, Wine, extra filesystems, etc.) depend on kernel configuration and memory and have not been individually verified on iPhone.
 
 ### Build
 
-> **Source note:** the current public **GNOME 50 build 4** is distributed through [Releases](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases). The `main` branch keeps the legacy LXQt / XFCE rootfs scripts; GNOME / GDM3 scripts and Retina-mode app changes live on the `ubuntu-desktop-gnome` branch. If you build from source, use that branch and include the GDM theme / icon alternatives fix described above.
+> **Source note:** the current public **GNOME 50 build 4** is distributed through [Releases](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases). `main` also carries the legacy LXQt / XFCE rootfs scripts; GNOME / GDM3 scripts and Retina-mode app changes live on the `ubuntu-desktop-gnome` branch. In December 2026 `main` was synced with upstream Kernarium `4c56c337` (newer CPU JIT / gadget and Virtio-GPU / Virgl / Venus updates), while keeping the UbuntuiOS rootfs and packaging changes; a build from this synced `main` must still be produced by CI before it is published as a Release.
 
 GitHub Actions workflow: [`.github/workflows/build-kernarium-ipa.yml`](.github/workflows/build-kernarium-ipa.yml)
 
@@ -202,6 +204,7 @@ docs/                      Architecture and graphics docs + UBUNTUIOS.md
 
 UbuntuiOS 基于 [Kernarium](https://github.com/imxieyi/Kernarium) 运行时改造，把一个可以直接启动的 **Ubuntu 26.04.1 LTS（arm64）** ext4 镜像内嵌进 iOS App。**无需越狱、无需电脑、无需 SSH 客户端**：装上 IPA，打开 App，就能在 iPhone / iPad 上看到真正的 Linux 桌面。
 
+- **内置常用应用**：镜像预装 Firefox（Mozilla 官方 Linux arm64 中文版）、LibreOffice Writer / Calc / Impress、VLC 以及 GNOME 全家桶；应用首次启动会弹出欢迎提示，说明这是由 AUGUS 与它的 AI 伙伴缔造的开源仓库项目，并给 GitHub 仓库链接。
 - **标准 Ubuntu 桌面**：**GNOME 50 / Wayland**、GDM3 登录界面与 Yaru 主题，不是简化桌面替代品。
 - **中英双语开箱即用**：`zh_CN.UTF-8` 与 `en_US.UTF-8` locale、Noto CJK 字体、GNOME 中文翻译，以及 **IBus + libpinyin** 拼音输入法。
 - **为手机屏优化**：GDM 与用户会话固定 **GNOME 1× 缩放**并关闭动画；App 的 **Retina mode**（默认开启）以 2× 渲染 **804×1556** 逻辑桌面，再由屏幕放大铺满，清晰且显著降低虚拟 GPU 负担。
@@ -316,11 +319,12 @@ sudo glmark2-drm              # 桌面 OpenGL / virgl 基准测试
 - **仅限 iOS 26+**：App 部署目标为 iOS / iPadOS 26.0，arm64。
 - **刷新率**：Linux guest 固定 60 Hz。
 - **Retina mode**：默认开启（2×，804×1556）；若更喜欢原生点对点模式或遇到渲染问题，可在设置中关闭。
+- **不支持在 Linux 客户机里使用 KVM**：UbuntuiOS 通过 User-Mode Linux 在 iOS 用户态运行 Ubuntu，没有 EL2 虚拟化，也没有 `/dev/kvm`。Docker 容器可以运行，但嵌套 KVM 加速不可用；客户机里的 QEMU 只能走 TCG 软件模拟，速度很慢。
 - 原版内核 / 运行时能力（Docker、Wine、额外文件系统等）取决于内核配置与内存，尚未在 iPhone 上逐一验证。
 
 ### 构建
 
-> **源码说明**：当前公开的 **GNOME 50 build 4** 通过 [Releases](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases) 分发。`main` 分支保留旧的 LXQt / XFCE rootfs 脚本；GNOME / GDM3 脚本与 Retina mode App 改动在 `ubuntu-desktop-gnome` 分支。自行构建请使用该分支，并确认包含上面提到的 GDM 主题 / 图标链接修复。
+> **源码说明**：当前公开的 **GNOME 50 build 4** 通过 [Releases](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases) 分发。`main` 分支也保留旧 LXQt / XFCE rootfs 脚本；GNOME / GDM3 脚本与 Retina mode App 改动在 `ubuntu-desktop-gnome` 分支。2026 年 12 月 `main` 已同步上游 Kernarium `4c56c337`（更新的 CPU JIT / gadget 与 Virtio-GPU / Virgl / Venus 改动），同时保留 UbuntuiOS 根镜像与打包脚本；同步后 `main` 的新 IPA 仍需经过 CI 构建后才会发布为 Release。
 
 GitHub Actions 工作流：[`.github/workflows/build-kernarium-ipa.yml`](.github/workflows/build-kernarium-ipa.yml)
 

@@ -120,7 +120,16 @@ cat /etc/systemd/system/ModemManager.service   # -> /dev/null（已屏蔽）
 
 ## 5. 构建产物
 
-### 当前公开 Release（build 4，GNOME 50 修复完整版）
+### 当前公开 Release（build 5，内置 Firefox 完整版）
+
+| 文件 | 内容 |
+|---|---|
+| `UbuntuiOS-1.0.3-build5-firefox.ipa` | 完整安装包，1,415,235,081 字节（约 1.32 GiB），sha256 `89183891f04ce9aab9fe1600786fd06c5aa312c2792651c0b4f97b3c5ae6fbd5` |
+| App 版本 | 1.0.3（`CFBundleVersion` 5）；首次启动弹出 AUGUS 与 AI 伙伴开源仓库提示 |
+| 内置应用 | Firefox 中文版（/opt/firefox）、LibreOffice Writer / Calc / Impress + 中文语言包、VLC、GNOME 应用套件 |
+| 下载页 | <https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.3-build5-firefox> |
+
+### 旧公开 Release（build 4，GNOME 50 修复完整版）
 
 | 文件 | 内容 |
 |---|---|
@@ -140,3 +149,18 @@ build 4 的 rootfs 修复包括：补齐 GDM 的 `gdm-theme.gresource` / `gdm-ic
 | `Kernarium-unsigned-ipa` | `Kernarium-unsigned.ipa` + `sha256.txt`（按 workflow run 生成，不等同于 build 4 Release 完整包） |
 
 `ipa` job 通过 `fileSystemSynchronizedGroups` 自动收录新增的 `JitAcceleration.swift` 与内置 `.ext4`，无需手改 `project.pbxproj`。
+
+## 6. 上游同步与 KVM 限制
+
+2026-12-30：`main` 已合并上游 Kernarium `4c56c337`（基线为 2026-12-01 的 `66be6aed`），合并时保留 UbuntuiOS 的 Ubuntu 根镜像脚本、Info.plist、JIT 加速、GNOME 打包与文档改动，并继续适配 iOS 26.5 SDK（音频会话、手柄设置、JIT display link 中的 iOS 27 API 走兼容分支）。
+
+- 上游带来的 CPU / GPU 加速更新位于 `darwin/cpu/`、`darwin/device/gpu/`、`dependencies/`、`kernel/` 等目录；本次仅完成代码同步，仍需通过 macOS CI 重新构建并验证 IPA。
+- **KVM 不可用**：UbuntuiOS 的 Linux 是 User-Mode Linux 客户机，运行在 iOS 应用用户态（EL0），没有 `/dev/kvm`，也无法访问 arm64 EL2 虚拟化；因此容器里不能使用 KVM 加速。Docker 可以运行，但其中的 QEMU/KVM 只能退化为 QEMU TCG 软件模拟。
+
+## 7. 内置应用与首次启动提示（build 5）
+
+- 根镜像脚本 `tools/rootfs/ubuntu/install-firefox.sh` 从 Mozilla 官方下载 Firefox Linux arm64 简体中文 `tar.xz`，解压到 `/opt/firefox`，创建 `/usr/local/bin/firefox`、桌面入口和 hicolor 图标；Ubuntu 26.04 的 `firefox` deb 只是 snap 过渡包，因此不使用 apt 的 `firefox`。
+- `build-ubuntu-img.sh` 另外预装 `libreoffice-writer`、`libreoffice-calc`、`libreoffice-impress`、`libreoffice-l10n-zh-cn`、`vlc` 以及 Firefox 需要的 GTK3/X11/ALSA 运行库。
+- App 在 `ContentView.swift` 中用 `@AppStorage("ubuntuiOS.welcomeShown")` 记录首次启动；第一次打开时弹出“欢迎使用 UbuntuiOS”，文案说明此应用为 AUGUS 与它的 AI 伙伴缔造的开源仓库项目，地址 <https://github.com/2cn79nfpnb-png/UbuntuiOS>，提供“打开开源仓库”和“开始使用”两个按钮。
+- 同时带回 `ubuntu-desktop-gnome` 分支的 GDM 修复（Yaru gresource alternatives 链接、删除无效 `monitors.xml`、GDM `scaling-factor=uint32 1`、重建 `greeter-dconf-defaults`、预生成 fontconfig 缓存）和 Retina mode 2×（804×1556，GPU 像素约为原来的 44%）。
+- 构建工作流改用 `deps-sources-v2-${{ hashFiles('dependencies/**') }}` 缓存键，避免旧 zlib base commit 导致 `Prepare sources` 失败；并删除了与 `package-ios-frameworks.sh --sdk device` 重复的 Linux/Android runtime 构建步骤。
