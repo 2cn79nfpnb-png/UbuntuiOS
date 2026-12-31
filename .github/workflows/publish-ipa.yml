@@ -1,0 +1,58 @@
+name: publish-ipa
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI run id whose Kernarium-unsigned-ipa artifact should be published
+        required: true
+        type: string
+      tag:
+        description: Release tag
+        required: true
+        type: string
+      title:
+        description: Release title
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Kernarium-unsigned-ipa
+          path: dist
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          set -euo pipefail
+          IPA="UbuntuiOS-1.0.3-build5-firefox.ipa"
+          mv dist/Kernarium-unsigned.ipa "$IPA"
+          SHA=$(sha256sum "$IPA" | awk '{print $1}')
+          SIZE=$(stat -c '%s' "$IPA")
+          cat > notes.md <<'NOTES'
+          ## UbuntuiOS 1.0.3 (build 5)
+
+          - 内置 **Firefox 中文版**（Mozilla 官方 Linux arm64 包，/opt/firefox）
+          - 额外内置 **LibreOffice Writer / Calc / Impress + 中文语言包**、**VLC**
+          - App 首次启动弹出欢迎提示：此应用为 AUGUS 与它的 AI 伙伴缔造的开源仓库项目，附仓库链接
+          - 补回 GDM 3 登录界面修复与 fontconfig 缓存
+          - 默认开启 **Retina 2×（804×1556）**，降低虚拟 GPU 负载
+          - 保留 StikDebug JIT、Virtio-GPU（virgl + Venus Vulkan）、IBus 拼音
+
+          Install with SideStore / AltStore; iOS / iPadOS 26.0+, arm64. Login: `ubuntu` / `123456`.
+
+          Repository: https://github.com/2cn79nfpnb-png/UbuntuiOS
+          NOTES
+          printf '\n- 文件大小：%s 字节\n- SHA-256：`%s`\n' "$SIZE" "$SHA" >> notes.md
+          gh release create "$TAG" "$IPA" --repo "$GITHUB_REPOSITORY" \
+            --title "$TITLE" --notes-file notes.md
