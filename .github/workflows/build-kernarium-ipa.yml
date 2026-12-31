@@ -1,6 +1,12 @@
 name: build-kernarium-ipa
 on:
   workflow_dispatch:
+    inputs:
+      reuse_run_id:
+        description: Reuse boot-base and ubuntu-rootfs artifacts from this run id
+        required: false
+        type: string
+        default: ""
   push:
     paths-ignore:
       - 'README.md'
@@ -12,6 +18,7 @@ env:
   HOMEBREW_NO_ENV_HINTS: "1"
 jobs:
   boot-base:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 350
     steps:
@@ -35,6 +42,7 @@ jobs:
           path: .build/base-release/release/uml-boot-base-aarch64.cpio.gz
 
   ubuntu-rootfs:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 350
     steps:
@@ -57,6 +65,7 @@ jobs:
 
   ipa:
     needs: [boot-base, ubuntu-rootfs]
+    if: ${{ !cancelled() && (needs.boot-base.result == 'success' || needs.boot-base.result == 'skipped') && (needs.ubuntu-rootfs.result == 'success' || needs.ubuntu-rootfs.result == 'skipped') }}
     runs-on: macos-26
     timeout-minutes: 350
     steps:
@@ -69,15 +78,35 @@ jobs:
             .build/kernel-cache
           key: deps-sources-v2-${{ hashFiles('dependencies/**') }}
       - name: Place bundled Ubuntu image into app resources
+        if: ${{ inputs.reuse_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: ubuntu-rootfs-img
           path: Kernarium/Kernarium
+      - name: Place bundled Ubuntu image into app resources (existing run)
+        if: ${{ inputs.reuse_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-rootfs-img
+          path: Kernarium/Kernarium
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
       - name: Download boot base
+        if: ${{ inputs.reuse_run_id == '' }}
         uses: actions/download-artifact@v4
         with:
           name: boot-base-aarch64
           path: .build/rootfs/starter-20260928-boot-base-r1
+      - name: Download boot base (existing run)
+        if: ${{ inputs.reuse_run_id != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: boot-base-aarch64
+          path: .build/rootfs/starter-20260928-boot-base-r1
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
       - name: Sync boot base descriptor
         run: |
           ARCH=.build/rootfs/starter-20260928-boot-base-r1/uml-boot-base-aarch64.cpio.gz
@@ -157,6 +186,19 @@ jobs:
         run: dependencies/build-ios-network.sh --platform ios --prefix .build/dependencies/ios-device-arm64/network --jobs $JOBS
       - name: Apple GPU prefix (device)
         run: dependencies/build-apple-gpu.sh --platform ios --prefix .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 --jobs $JOBS
+      # The descriptor sync steps rewrite tracked files with the artifacts this
+      # run just built. Commit them locally so package-from-commit.py, which
+      # clones HEAD and refuses dirty runtime inputs, packages a clean commit.
+      - name: Commit generated runtime descriptors
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add kernel/mainline-6.18/artifacts/accepted-4k.env \
+                  kernel/mainline-6.18/artifacts/accepted-android-4k.env \
+                  tools/rootfs/boot-ramdisk/accepted-aarch64.env
+          if ! git diff --cached --quiet; then
+            git commit -m "CI: accept build artifacts for device package"
+          fi
       # package-ios-frameworks.sh --sdk device now clones the commit and builds
       # the Linux/Android runtimes itself, so building them before this step
       # would compile the same runtimes twice.
