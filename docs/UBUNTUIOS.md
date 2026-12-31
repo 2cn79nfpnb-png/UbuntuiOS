@@ -120,7 +120,16 @@ cat /etc/systemd/system/ModemManager.service   # -> /dev/null（已屏蔽）
 
 ## 5. 构建产物
 
-### 当前公开 Release（build 4，GNOME 50 修复完整版）
+### 当前公开 Release（build 5，内置 Firefox 完整版）
+
+| 文件 | 内容 |
+|---|---|
+| `UbuntuiOS-1.0.3-build5-firefox.ipa` | 完整安装包，1,415,235,081 字节（约 1.32 GiB），sha256 `89183891f04ce9aab9fe1600786fd06c5aa312c2792651c0b4f97b3c5ae6fbd5` |
+| App 版本 | 1.0.3（`CFBundleVersion` 5）；首次启动弹出 AUGUS 与 AI 伙伴开源仓库提示 |
+| 内置应用 | Firefox 中文版（/opt/firefox）、LibreOffice Writer / Calc / Impress + 中文语言包、VLC、GNOME 应用套件 |
+| 下载页 | <https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.3-build5-firefox> |
+
+### 旧公开 Release（build 4，GNOME 50 修复完整版）
 
 | 文件 | 内容 |
 |---|---|

@@ -8,8 +8,8 @@
 
 **把完整的 Ubuntu 26.04.1 LTS GNOME 桌面装进口袋：GNOME 50 / Wayland、中英双语界面与 IBus 拼音、Virtio-GPU 3D 加速和 StikDebug JIT，无需越狱，一个 IPA 开箱即用。**
 
-[![Download latest IPA](https://img.shields.io/badge/Download%20build%204%20IPA-1.02%20GiB-2ea043?style=for-the-badge&logo=github&logoColor=white)](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.2-build4-gnome-fix)
-[![Latest Release](https://img.shields.io/badge/Release-v1.0.2--build4--gnome--fix-0969da?logo=github)](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.2-build4-gnome-fix)
+[![Download latest IPA](https://img.shields.io/badge/Download%20build%205%20IPA-1.32%20GiB-2ea043?style=for-the-badge&logo=github&logoColor=white)](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.3-build5-firefox)
+[![Latest Release](https://img.shields.io/badge/Release-v1.0.3--build5--firefox-0969da?logo=github)](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.3-build5-firefox)
 [![License: GPL v2+](https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg)](LICENSES/)
 [![Platform](https://img.shields.io/badge/Platform-iOS%2026%2B%20%7C%20arm64-000000?logo=apple&logoColor=white)](#)
 [![Guest OS](https://img.shields.io/badge/Guest-Ubuntu%2026.04.1%20LTS-E95420?logo=ubuntu&logoColor=white)](#)
@@ -54,18 +54,18 @@ UbuntuiOS is built on the [Kernarium](https://github.com/imxieyi/Kernarium) runt
 | GPU | Virtio-GPU: virgl (OpenGL 4.6 / GLES 3.2) + Venus Vulkan 1.4 → Zink / KosmicKrisp → Metal |
 | CPU | arm64 interpreter by default; JIT via StikDebug (`universal.js`) |
 | Image | ext4 rootfs 3.3 GB; writable overlay is recreated on every boot |
-| Latest release | **v1.0.2-build4-gnome-fix** — complete IPA, 1.02 GiB (1,097,968,066 bytes) |
+| Latest release | **v1.0.3-build5-firefox** — complete IPA, 1.32 GiB (1,415,235,081 bytes) |
 
 ### Download & install
 
-> **Download the complete build 4 IPA:**
-> [`UbuntuiOS-1.0.2-build4-gnome-fix.ipa`](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/download/v1.0.2-build4-gnome-fix/UbuntuiOS-1.0.2-build4-gnome-fix.ipa) · [Releases page](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.2-build4-gnome-fix)
+> **Download the complete build 5 IPA (Firefox + LibreOffice + VLC):**
+> [`UbuntuiOS-1.0.3-build5-firefox.ipa`](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/download/v1.0.3-build5-firefox/UbuntuiOS-1.0.3-build5-firefox.ipa) · [Releases page](https://github.com/2cn79nfpnb-png/UbuntuiOS/releases/tag/v1.0.3-build5-firefox)
 
-1. Download the file above (about **1.02 GiB / 1.1 GB**).
+1. Download the file above (about **1.32 GiB / 1.4 GB**).
 2. Verify (optional but recommended):
    ```bash
-   shasum -a 256 UbuntuiOS-1.0.2-build4-gnome-fix.ipa
-   # b6f420d5051881e09d511ee21f8fc782b9dee17ebb0e5e63bc4e6441695e0fdf
+   shasum -a 256 UbuntuiOS-1.0.3-build5-firefox.ipa
+   # 89183891f04ce9aab9fe1600786fd06c5aa312c2792651c0b4f97b3c5ae6fbd5
    ```
 3. Open [SideStore](https://sidestore.io) or [AltStore](https://altstore.io) → **My Apps → +** → choose the IPA. A free Apple ID works; free signatures expire after 7 days.
 4. Free at least **16 GB** of storage on the device. On first launch the app copies the bundled rootfs (~3.3 GB) into its Documents folder and creates an 8 GiB writable overlay.
