@@ -38,6 +38,7 @@ UbuntuiOS is built on the [Kernarium](https://github.com/imxieyi/Kernarium) runt
 - **iPhone-friendly display**: GDM and the user session are locked to **1× GNOME scaling** with no animations; the app's **Retina mode** (default on) renders a 2×, **804×1556** logical desktop and lets the display scale it to fill the panel — crisp and much lighter on the virtual GPU.
 - **Real 3D acceleration**: Mesa 26.2 Virtio-GPU userspace drivers — virgl for OpenGL 4.6 / GLES 3.2, and Vulkan 1.4 Venus via Zink + KosmicKrisp to Metal.
 - **StikDebug JIT**: optionally prepare executable memory through StikDebug so the guest runs on the JIT engine instead of the slow gadget interpreter.
+- **Built-in apps**: Firefox (Mozilla official Linux arm64 zh-CN build), LibreOffice Writer / Calc / Impress, VLC and the GNOME app suite are preinstalled in the image. The first time the app opens, a welcome alert introduces the project as an open-source repository built by AUGUS and its AI partner, with a link to the repository.
 - **Self-contained image**: desktop, fonts, input method, networking, 3D drivers and test tools are all inside the bundled ext4 image; no downloads are needed on first boot.
 
 ### At a glance
@@ -203,6 +204,7 @@ docs/                      Architecture and graphics docs + UBUNTUIOS.md
 
 UbuntuiOS 基于 [Kernarium](https://github.com/imxieyi/Kernarium) 运行时改造，把一个可以直接启动的 **Ubuntu 26.04.1 LTS（arm64）** ext4 镜像内嵌进 iOS App。**无需越狱、无需电脑、无需 SSH 客户端**：装上 IPA，打开 App，就能在 iPhone / iPad 上看到真正的 Linux 桌面。
 
+- **内置常用应用**：镜像预装 Firefox（Mozilla 官方 Linux arm64 中文版）、LibreOffice Writer / Calc / Impress、VLC 以及 GNOME 全家桶；应用首次启动会弹出欢迎提示，说明这是由 AUGUS 与它的 AI 伙伴缔造的开源仓库项目，并给 GitHub 仓库链接。
 - **标准 Ubuntu 桌面**：**GNOME 50 / Wayland**、GDM3 登录界面与 Yaru 主题，不是简化桌面替代品。
 - **中英双语开箱即用**：`zh_CN.UTF-8` 与 `en_US.UTF-8` locale、Noto CJK 字体、GNOME 中文翻译，以及 **IBus + libpinyin** 拼音输入法。
 - **为手机屏优化**：GDM 与用户会话固定 **GNOME 1× 缩放**并关闭动画；App 的 **Retina mode**（默认开启）以 2× 渲染 **804×1556** 逻辑桌面，再由屏幕放大铺满，清晰且显著降低虚拟 GPU 负担。

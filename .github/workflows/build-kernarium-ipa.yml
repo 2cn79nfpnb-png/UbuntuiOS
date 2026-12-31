@@ -67,9 +67,7 @@ jobs:
             external/sources
             .build/dependency-cache
             .build/kernel-cache
-          key: deps-sources-${{ github.sha }}
-          restore-keys: |
-            deps-sources-
+          key: deps-sources-v2-${{ hashFiles('dependencies/**') }}
       - name: Place bundled Ubuntu image into app resources
         uses: actions/download-artifact@v4
         with:
@@ -159,14 +157,9 @@ jobs:
         run: dependencies/build-ios-network.sh --platform ios --prefix .build/dependencies/ios-device-arm64/network --jobs $JOBS
       - name: Apple GPU prefix (device)
         run: dependencies/build-apple-gpu.sh --platform ios --prefix .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 --jobs $JOBS
-      - name: Configure Linux runtime
-        run: cmake --preset kernarium-ios-device
-      - name: Build Linux runtime
-        run: cmake --build --preset kernarium-ios-device -j $JOBS
-      - name: Configure Android runtime
-        run: cmake --preset kernarium-ios-device-android
-      - name: Build Android runtime
-        run: cmake --build --preset kernarium-ios-device-android -j $JOBS
+      # package-ios-frameworks.sh --sdk device now clones the commit and builds
+      # the Linux/Android runtimes itself, so building them before this step
+      # would compile the same runtimes twice.
       - name: Package frameworks
         run: sh Kernarium/scripts/package-ios-frameworks.sh --sdk device
       - name: Build app

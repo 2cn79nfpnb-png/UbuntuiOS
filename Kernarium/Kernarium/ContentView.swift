@@ -18,6 +18,8 @@ struct ContentView: View {
     @State private var framebufferKeyboardVisible = false
     @State private var specialKeysExpanded = false
     @State private var settingsPresented = false
+    @AppStorage("ubuntuiOS.welcomeShown") private var welcomeShown = false
+    @State private var welcomePresented = false
     /// Whether the window scene fills the screen. Until the view is in a
     /// scene, it is taken to be a window, which is the system's own default.
     @State private var sceneCoversScreen = false
@@ -129,11 +131,27 @@ struct ContentView: View {
         .sheet(isPresented: $settingsPresented) {
             EmulatorSettingsView()
         }
+        .alert("欢迎使用 UbuntuiOS", isPresented: $welcomePresented) {
+            Button("打开开源仓库") {
+                if let url = URL(string: "https://github.com/2cn79nfpnb-png/UbuntuiOS") {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("开始使用", role: .cancel) {}
+        } message: {
+            Text("此应用为 AUGUS 与它的 AI 伙伴缔造的开源仓库项目。\n地址：https://github.com/2cn79nfpnb-png/UbuntuiOS")
+        }
+        .onChange(of: welcomePresented) { _, presented in
+            if !presented { welcomeShown = true }
+        }
         .onChange(of: settingsPresented) { _, presented in
             // The sheet takes the keys, the on-screen keyboard's among them.
             if presented { framebufferKeyboardVisible = false }
         }
         .onAppear {
+            if !welcomeShown {
+                welcomePresented = true
+            }
             serialConsole.startObserving()
             launcher.displayCoveredChanged(guestViewMode != .framebuffer)
             let window = GuestPictureInPicture.shared
@@ -1046,8 +1064,13 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     private let session: BackgroundSession
     private var stylusObservers: [NSObjectProtocol] = []
 
-    /// Kernarium's one switch: native, or one guest pixel to a point.
-    var displayScale: GuestDisplayScale { configuration.retinaMode ? .native : .points }
+    /// Retina mode renders at 2 guest pixels per point instead of the
+    /// screen's native 3x. On an iPhone 16 Pro that is 804x1556 instead of
+    /// 1206x2334: the guest gets an even, 800-pixel-wide desktop that stays
+    /// above GNOME Shell's minimum mode width, while the virtual GPU
+    /// composites about 44% of the pixels. The remaining screen pixels come
+    /// from the display's scanout scaling, so the UI still fills the panel.
+    var displayScale: GuestDisplayScale { configuration.retinaMode ? .factor(2) : .points }
 
     /// The unit tests make launchers of their own.
     init(

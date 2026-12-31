@@ -147,3 +147,11 @@ build 4 的 rootfs 修复包括：补齐 GDM 的 `gdm-theme.gresource` / `gdm-ic
 
 - 上游带来的 CPU / GPU 加速更新位于 `darwin/cpu/`、`darwin/device/gpu/`、`dependencies/`、`kernel/` 等目录；本次仅完成代码同步，仍需通过 macOS CI 重新构建并验证 IPA。
 - **KVM 不可用**：UbuntuiOS 的 Linux 是 User-Mode Linux 客户机，运行在 iOS 应用用户态（EL0），没有 `/dev/kvm`，也无法访问 arm64 EL2 虚拟化；因此容器里不能使用 KVM 加速。Docker 可以运行，但其中的 QEMU/KVM 只能退化为 QEMU TCG 软件模拟。
+
+## 7. 内置应用与首次启动提示（build 5）
+
+- 根镜像脚本 `tools/rootfs/ubuntu/install-firefox.sh` 从 Mozilla 官方下载 Firefox Linux arm64 简体中文 `tar.xz`，解压到 `/opt/firefox`，创建 `/usr/local/bin/firefox`、桌面入口和 hicolor 图标；Ubuntu 26.04 的 `firefox` deb 只是 snap 过渡包，因此不使用 apt 的 `firefox`。
+- `build-ubuntu-img.sh` 另外预装 `libreoffice-writer`、`libreoffice-calc`、`libreoffice-impress`、`libreoffice-l10n-zh-cn`、`vlc` 以及 Firefox 需要的 GTK3/X11/ALSA 运行库。
+- App 在 `ContentView.swift` 中用 `@AppStorage("ubuntuiOS.welcomeShown")` 记录首次启动；第一次打开时弹出“欢迎使用 UbuntuiOS”，文案说明此应用为 AUGUS 与它的 AI 伙伴缔造的开源仓库项目，地址 <https://github.com/2cn79nfpnb-png/UbuntuiOS>，提供“打开开源仓库”和“开始使用”两个按钮。
+- 同时带回 `ubuntu-desktop-gnome` 分支的 GDM 修复（Yaru gresource alternatives 链接、删除无效 `monitors.xml`、GDM `scaling-factor=uint32 1`、重建 `greeter-dconf-defaults`、预生成 fontconfig 缓存）和 Retina mode 2×（804×1556，GPU 像素约为原来的 44%）。
+- 构建工作流改用 `deps-sources-v2-${{ hashFiles('dependencies/**') }}` 缓存键，避免旧 zlib base commit 导致 `Prepare sources` 失败；并删除了与 `package-ios-frameworks.sh --sdk device` 重复的 Linux/Android runtime 构建步骤。
