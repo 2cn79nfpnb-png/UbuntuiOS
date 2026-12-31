@@ -186,6 +186,23 @@ jobs:
         run: dependencies/build-ios-network.sh --platform ios --prefix .build/dependencies/ios-device-arm64/network --jobs $JOBS
       - name: Apple GPU prefix (device)
         run: dependencies/build-apple-gpu.sh --platform ios --prefix .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64 --jobs $JOBS
+      # The Android runtime embeds the accepted UmlArm64Aot framework. Its
+      # artifact is published with upstream's Andarium release and is installed
+      # under the release directory name CMake looks for.
+      - name: Install Android AOT artifact
+        run: |
+          AOT_TAR="$PWD/.build/android/aot.tar.gz"
+          AOT_DIR=lineage24-mainline6.18-4k-20261224-los24-r44
+          mkdir -p .build/android/aot
+          curl -fL --retry 3 --retry-delay 5 -o "$AOT_TAR" \
+            https://github.com/imxieyi/Kernarium/releases/download/andarium-1.4/${AOT_DIR}-aot.tar.gz
+          tar -xzf "$AOT_TAR" -C .build/android/aot
+          rm -rf ".build/android/aot/$AOT_DIR"
+          mv ".build/android/aot/${AOT_DIR}-aot" ".build/android/aot/$AOT_DIR"
+          rm -f "$AOT_TAR"
+          python3 tools/aot/release_artifact.py verify \
+            --artifact ".build/android/aot/$AOT_DIR" \
+            --accepted android/lineage-24/metadata/accepted-aot.env
       # The descriptor sync steps rewrite tracked files with the artifacts this
       # run just built. Commit them locally so package-from-commit.py, which
       # clones HEAD and refuses dirty runtime inputs, packages a clean commit.
